@@ -25,13 +25,12 @@
 #include <flash_n.hpp>
 #include <usarts.hpp>
 #include <pinout.hpp>
-#include <mt29f4g.hpp>
+#include <nand_archive_project.hpp>
 #include <ais2ih.hpp>
 
 // мои библиотеки для данного проекта
 #include <Data.h> // данные для метаданных
 #include <MetaData.h> // сгенерировано для создания секции линкера "meta_data" после векторов прерываний 
-#include <nand.hpp>
 #include <bk.hpp>
 
 #include <turbo.hpp>
@@ -175,6 +174,7 @@ static void SaveReisHistoryToEEP(ereis_t* reisNow)
 }
 static void SaveState30ToEEP_Async(void)
 {
+    if (!Ram.hasWriteCursor()) return;
     eep_save_state30_t s;
     s.State = *(work_state_t*) &workData;
   //  if (s.State.AppState == APP_WORK || s.State.AppState == APP_SET_TIME)
@@ -209,7 +209,7 @@ static void bk_callback(void* buf, uint8_t size)
 	}
     if (workData.AppState == APP_WORK)
     {
-       Ram.write(&workData.time, sizeof(RamData_t)); 
+       if (!Ram.write(&workData.time, sizeof(RamData_t))) { StandBy(); workData.AppState = APP_IDLE; } 
     }
 }
 static void UpdateThenPowered(void)
@@ -220,50 +220,53 @@ static void RunCmd(void)
 {
 	switch (Com.buf[CMD_POS])
 	{
-		case CMD_TIME_SYNC:
-		if (Com.Count == HEADER_LEN + 4 + CRC_LEN)
-		{
-			int32_t* wait_time = (int32_t*) &Com.buf[DATA_POS];
-			wdt_disable();
-			//setup sleep timer, stop all peripheral work, goto idle mode
-			if (*wait_time == 0)
-			{
-				StandBy();
-				workData.AppState = APP_IDLE;  
-                SaveState30ToEEP_Async();		
-                NAND_Check(); // wcursor = lastReis
-                //Ram.InitNewReis();
-			}
-			else
-			{
-				Clock.resetTik();
-				workData.time = *wait_time;
-				if (workData.AppState > APP_DELAY)
-				{
-					workData.AppState = APP_SET_TIME;
-					StandBy();
+        case CMD_TIME_SYNC:
+        if (Com.Count == HEADER_LEN + 4 + CRC_LEN)
+        {
+            const int32_t wait = *(int32_t*) &Com.buf[DATA_POS];
+            wdt_disable();
+            if (!wait) {
+                StandBy();
+                workData.AppState = APP_IDLE;
+                SaveState30ToEEP_Async(); // guarded: preserve a previous valid EEPROM cursor on failure
+                Ram.closeWriteCursor();
+                Ram.MountArchive();
+            } else if (workData.AppState > APP_DELAY) {
+                StandBy();
+                workData.AppState = APP_IDLE;
+                // An explicit TIME_SYNC may request a new run. Never infer this from a failed boot.
+                if (Ram.MountArchive()) {
+                    ResetErrorsInEEP();
                     SaveReisHistoryToEEP((ereis_t*) &Ram.LastReis);
-                    Ram.InitNewReis();
-				}
-				ResetErrorsInEEP();
-                SaveState30ToEEP_Async();		
-			}
-		}
-		break;
-		case CMD_BEACON:
-		if (Com.Count == HEADER_LEN + 4 + CRC_LEN)
-		{
-			Clock.resetTik();
-			workData.time =  *(int32_t*)(&Com.buf[DATA_POS]);
-			// ведущий модуль уже заработал если данный модуль еще спит то нужно также переходить в работу
-			if (workData.AppState != APP_WORK)
-			{
-				workData.AppState = APP_WORK;
-				WakeUp();
-				Ram.ResetPageBase();				
-			}
-		}
-		break;
+                    if (Ram.startClear()) {
+                        Clock.resetTik();
+                        workData.time = wait;
+                        workData.AppState = APP_DELAY;
+                        SaveState30ToEEP_Async();
+                        wdt_enable(WDTO_N);
+                    }
+                }
+            } else if (workData.AppState == APP_DELAY && Ram.hasWriteCursor()) {
+                Clock.resetTik();
+                workData.time = wait;
+                SaveState30ToEEP_Async();
+            }
+        }
+        break;
+        case CMD_BEACON:
+        if (Com.Count == HEADER_LEN + 4 + CRC_LEN &&
+            (workData.AppState == APP_WORK ||
+             (workData.AppState == APP_DELAY && Ram.ResetPageBase())))
+        {
+            Clock.resetTik();
+            workData.time = *(int32_t*) &Com.buf[DATA_POS];
+            if (workData.AppState != APP_WORK) {
+                workData.AppState = APP_WORK;
+                WakeUp();
+                SaveState30ToEEP_Async();
+            }
+        }
+        break;
 		case CMD_TURBO:
             Turbo.Set(Com.buf[DATA_POS]);
 		break;
@@ -289,12 +292,12 @@ static void RunCmd(void)
 			
 			if (from == 0) 
 			{
-                NAND_ReadModel(dptr);
+                nand_archive::readModel<flash_nand_t>(Ram, dptr);
 				Com.CRCSend(n+HEADER_LEN);
 			}
 			else if (from == 128)
 			{
-                NAND_ReadBadBlocks(dptr, n/2);
+                nand_archive::readBadBlocks(Ram, dptr, n/2);
 				Com.CRCSend(n+HEADER_LEN);
 			}
 			else if (from == 16)// eep_errors_t
@@ -353,53 +356,35 @@ static void RunCmd(void)
 		case CMD_INFO:
 		Com.CRCSend(ReadMetaData(&Com.buf[DATA_POS], Com.buf[DATA_POS], (Com.Count == HEADER_LEN+1+2+2)? *(uint16_t*)(&Com.buf[DATA_POS+1]): 0)+HEADER_LEN);
 		break;
-   		case CMD_ERAM_CLEAR:
-			if (*(uint32_t*)(&Com.buf[DATA_POS]) == 0x12345678)
-			{
+        case CMD_ERAM_CLEAR:
+            if (workData.AppState == APP_IDLE && Com.Count == HEADER_LEN + 4 + CRC_LEN &&
+                *(uint32_t*)(&Com.buf[DATA_POS]) == 0x12345678) {
                 wdt_disable();
-				Ram.NAND_Format();				
-				Com.CRCSend(HEADER_LEN+4);
-                NAND_Check();                
-			}
-		break;
+                if (Ram.NAND_Format()) Com.CRCSend(HEADER_LEN+4);
+            }
+        break;
 	}
 }
 
 int main(void)
 {
     Ram.CallbackRegister(&cbNANDErr);
-    NAND_Check();
-//	StandBy(); должно быть поумолчанию
-    
-	if (eep_save30.State.AppState != APP_IDLE) // жопа	
-	{		
-		workData.time = eep_save30.State.time;
-		
-		if (eep_save30.State.AppState == APP_DELAY)
-		{
-			workData.AppState = APP_DELAY;
-            Ram.InitNewReis();            
-		}
-		else if(eep_save30.State.AppState == APP_WORK)
-		{
-			workData.AppState = APP_WORK;
-			// восстановим последний кадр и состояние курсора записи из NAND
-			if (!Ram.Restore((lastReisInfo_t*) &eep_save30.reis, sizeof(RamData_t), &workData.time)) 
-                // если неудачно то начнем новый рейс с сохраненного кадра 
-                Ram.InitNewReis();
-		}
-		else
-		{
-			 // жопа полная				
-		}
-		
-        Ram.CheckReis((lastReisInfo_t*) &eep_save30.reis);
-		SaveResetInEEP(&workData.time);		
-		ResetFunction = 77;
-		
-	}
-	
-	LastKadrEEPChargeUpdate = workData.time;
+    const bool archiveMounted = Ram.MountArchive();
+    const uint8_t savedState = eep_save30.State.AppState;
+    if (savedState == APP_DELAY || savedState == APP_WORK) {
+        workData.time = eep_save30.State.time;
+        if (archiveMounted && Ram.Restore((lastReisInfo_t*)&eep_save30.reis,
+                                           sizeof(RamData_t), &workData.time,
+                                           savedState == APP_DELAY)) {
+            workData.AppState = savedState;
+        }
+        // On failure stay in read/service-only IDLE without overwriting saved state.
+        SaveResetInEEP(&workData.time);
+        ResetFunction = 77;
+    } else if (savedState == APP_SET_TIME || savedState == APP_CLEAR_RAM) {
+        Ram.archiveFault(NAND_BAD_RESTORE_2); // interrupted preparation, not permission to erase
+    }
+    LastKadrEEPChargeUpdate = workData.time;
 			
 	Com.setRS485mode();
     Com.setFullDuplexmode();
@@ -491,32 +476,17 @@ int main(void)
 
 				break;					
 				
-				case APP_SET_TIME:
-				
-				    StandBy();	
-					
-					if (!Ram.cleared()) 
-					{
-						Ram.startClear();
-					}
-					workData.AppState = APP_CLEAR_RAM;
-				break;
-					
-				case APP_CLEAR_RAM:					
-					if (Ram.checkReadReady()) 
-					{
-						workData.AppState = APP_DELAY;
-						SaveState30ToEEP_Async();					
-						wdt_enable(WDTO_N);
-					}
-				break;
+                case APP_SET_TIME:
+                case APP_CLEAR_RAM:
+                    workData.AppState = APP_IDLE;
+                    Ram.closeWriteCursor();
+                break;
 				case APP_DELAY:					
-					if (workData.time >= 0)
+					if (workData.time >= 0 && Ram.ResetPageBase())
 					{						
 						workData.AppState = APP_WORK;	
 												
 			ResetFunction = 7;
-						Ram.ResetPageBase();
 			ResetFunction = 8;
 						SaveState30ToEEP_Async();					
 			ResetFunction = 9;												

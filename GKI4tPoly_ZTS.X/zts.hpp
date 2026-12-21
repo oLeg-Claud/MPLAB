@@ -188,22 +188,35 @@ template<class Flash> struct Journal {
         return (r.tag==DataTag || r.tag==PackedData) && r.crc==crc32(&r,60) &&
             ((r.tag==DataTag && !(r.quality&GammaWindow)) || r.windowCRC==crc32(&r,72));
     }
-    bool mount() {
+    bool mount(bool allowEmpty=false) {
         next=0; session=id=used=0; number=0; failed=false;
         if(!flash->Pages || !flash->ready()) return fail();
+        bool empty;
         uint32_t hi=flash->Pages;
         while(next<hi) {
             uint32_t mid=next+(hi-next)/2;
-            if(flash->blank(mid)) hi=mid; else next=mid+1;
+            if(!flash->blankChecked(mid,empty)) return fail();
+            if(empty) hi=mid; else next=mid+1;
         }
-        if((next && flash->blank(0)) || (!next && !flash->blank(flash->Pages-1))) return fail();
+        if(!next) {
+            // A healthy empty archive is commissioning, not implicit recovery.
+            if(!allowEmpty || !flash->blankChecked(0,empty) || !empty ||
+               !flash->blankChecked(flash->Pages-1,empty) || !empty) return fail();
+            id=1;
+            return true;
+        }
+        if(!flash->blankChecked(0,empty) || empty ||
+           !flash->blankChecked(next-1,empty) || empty) return fail();
+        if(next<flash->Pages && (!flash->blankChecked(next,empty) || !empty)) return fail();
+        if(next+1<flash->Pages && (!flash->blankChecked(next+1,empty) || !empty)) return fail();
         // Legacy runs used only the low 32 MiB on GD. Refuse a disconnected upper region.
         if(flash->Pages>0x20000UL && next>0x20000UL &&
-           (flash->blank(0x1ffffUL) || flash->blank(0x20000UL))) return fail();
+           (!flash->blankChecked(0x1ffffUL,empty) || empty ||
+            !flash->blankChecked(0x20000UL,empty) || empty)) return fail();
         uint32_t first=0;
         Header h;
         for(;first<next;++first) {
-            flash->read(first,&h,sizeof h);
+            if(!flash->readChecked(first,&h,sizeof h)) return fail();
             if(validHeader(h,first)) {
                 if(h.session!=1) return fail();
                 break;
@@ -224,8 +237,8 @@ template<class Flash> struct Journal {
         // Recover the header address from sample number, never rewrite a torn page.
         for(uint32_t i=next;i>first;) {
             --i;
-            if(next-i>33 || flash->blank(i)) return fail();
-            flash->read(i,buf,256);
+            if(next-i>33 || !flash->blankChecked(i,empty) || empty) return fail();
+            if(!flash->readChecked(i,buf,256)) return fail();
             memcpy(&h,buf,sizeof h);
             if(validHeader(h,i)) return resume(h.session);
             for(int off=180;off>=0;off-=4) {
@@ -238,19 +251,19 @@ template<class Flash> struct Journal {
                 const uint32_t delta=(r.sample-1)*(packed?76UL:256UL);
                 if((delta&255)!=(unsigned)off || i<=delta/256) return fail();
                 const uint32_t base=i-1-delta/256;
-                flash->read(base,&h,sizeof h);
+                if(!flash->readChecked(base,&h,sizeof h)) return fail();
                 if(!validHeader(h,base) || h.session!=r.session || h.version!=(packed?2:1)) return fail();
                 if(r.sample>1) {
                     Record prev;
                     const uint32_t a=i*256UL+off-(packed?76:256);
-                    flash->read(a/256,&prev,sizeof prev,uint8_t(a));
+                    if(!flash->readChecked(a/256,&prev,sizeof prev,uint8_t(a))) return fail();
                     if(!validPage(prev) || prev.tag!=tag || prev.session!=r.session ||
                        prev.sample+1!=r.sample) return fail();
                 }
                 return resume(r.session);
             }
         }
-        return first==next ? !full() : fail();
+        return first==next && allowEmpty ? !full() : fail();
     }
     void close() {
         if(!session) return;
@@ -259,8 +272,9 @@ template<class Flash> struct Journal {
         session=0;
         if(!id) failed=true;
     }
+    bool canOpen() const { return !failed && !full() && !session && id; }
     bool open(Header& h) {
-        if(failed || full() || session || !id) return false;
+        if(!canOpen()) return false;
         memcpy(h.magic,"GZ02",4); h.session=id; h.version=2; h.page=next;
         h.tag=PackedHeader; h.crc=crc32(&h,60);
         memcpy(buf,&h,sizeof h); used=sizeof h;
@@ -297,13 +311,13 @@ private:
         return !full();
     }
     bool flush() {
-        if(full() || !used || !flash->blank(next)) return fail();
+        bool empty;
+        if(full() || !used || !flash->blankChecked(next,empty) || !empty) return fail();
         memset(buf+used,255,256-used);
         if(!flash->program(next,buf,256)) return fail();
         uint8_t check[64];
         for(uint16_t i=0;i<256;i+=64) {
-            flash->read(next,check,64,uint8_t(i));
-            if(memcmp(check,buf+i,64)) return fail();
+            if(!flash->readChecked(next,check,64,uint8_t(i)) || memcmp(check,buf+i,64)) return fail();
         }
         ++next; used=0;
         return true;

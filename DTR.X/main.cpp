@@ -14,11 +14,10 @@
 #ifdef DIOD
 #include <Indicator.hpp>
 #endif
-#include <nand.hpp>
 #include <flash_n.hpp>
 #include <getarg.h>
 #include <usarts.hpp>
-#include <mt29f4g.hpp>
+#include <nand_archive_project.hpp>
 #include <ais2ih.hpp>
 #include <flash_n.hpp>
 #include "Cart.hpp"
@@ -250,6 +249,7 @@ static void SaveReisHistoryToEEP(ereis_t* reisNow)
 }
 static void SaveState30ToEEP_Async(void)
 {
+    if (!Ram.hasWriteCursor()) return;
     eep_save_state30_t s;
     s.State = *(work_state_t*) &workData;
   //  if (s.State.AppState == APP_WORK || s.State.AppState == APP_SET_TIME)
@@ -326,7 +326,7 @@ static void WorkEvent(buf_len_t len)
 	d.accel.T = Ais2ih.ReadT();
 	Ais2ih.ReadXYZ(&d.accel.X);
 //    UpdateTstRAM(&d.tstram);
-	if (!Ram.write((uint8_t*) &d, sizeof(RamData_t))) SaveNANDErrInEEP(1);// err.ram++;	
+	if (!Ram.write((uint8_t*) &d, sizeof(RamData_t))) { StandBy(); workData.AppState = APP_IDLE; }	
 }
 
 static void GetMetrEvent(buf_len_t size)
@@ -354,69 +354,69 @@ static void EchoEvent(buf_len_t size)
     }
 }
 
+static bool ArchiveReadSelected;
+
 static void RunCmd(void)
 {
     wdt_disable();            
     
 	switch (Com.buf[CMD_POS])
 	{
-		case CMD_TIME_SYNC:
-		if ((Com.Count == HEADER_LEN + 8 + CRC_LEN)||(Com.Count == HEADER_LEN + 4 + CRC_LEN))
-		{
-			int32_t* wait_time = (int32_t*) &Com.buf[DATA_POS];
-			
-			//setup sleep timer, stop all peripheral work, goto idle mode
-			if (*wait_time == 0)
-			{
-				StandBy();
+        case CMD_TIME_SYNC:
+        if (Com.Count == HEADER_LEN + 4 + CRC_LEN || Com.Count == HEADER_LEN + 8 + CRC_LEN)
+        {
+            const int32_t wait = *(int32_t*) &Com.buf[DATA_POS];
+            ArchiveReadSelected = false;
+            wdt_disable();
+            if (!wait) {
+                StandBy();
+                if (workData.AppState == APP_WORK && Ram.hasWriteCursor() && !Ram.flash())
+                    SaveNANDErrInEEP(NAND_UNCERTAIN);
                 logger.write_StopWorkTime(workData.rtc);
-                if (workData.AppState != APP_IDLE)
-                {
-                    if (workData.AppState == APP_WORK)
-                    {
-                        if (!Ram.flash()) SaveNANDErrInEEP(1);// err.ram++;	
-                    }
-                    workData.AppState = APP_IDLE;  
-                    SaveState30ToEEP_Async();		
-                }
-                Ram.NAND_CheckFormat();//  NAND_Check(); // wcursor = lastReis
-                //Ram.InitNewReis();
-			}
-			else
-			{
-				Clock.resetTik();
-				workData.time = *wait_time;
-                
-                if (Com.Count == HEADER_LEN + 8 + CRC_LEN) workData.rtc = *((uint32_t*) &Com.buf[DATA_POS+4]);
-                logger.start_new_record();
-                logger.write_StartDelayTime(workData.rtc);
-                
-				if (workData.AppState > APP_DELAY)
-				{
-					workData.AppState = APP_SET_TIME;
-					StandBy();
+                workData.AppState = APP_IDLE;
+                SaveState30ToEEP_Async(); // guarded: preserve a previous valid EEPROM cursor on failure
+                Ram.closeWriteCursor();
+                Ram.MountArchive();
+            } else if (workData.AppState > APP_DELAY) {
+                StandBy();
+                workData.AppState = APP_IDLE;
+                // An explicit TIME_SYNC may request a new run. Never infer this from a failed boot.
+                if (Ram.MountArchive()) {
+                    ResetErrorsInEEP();
                     SaveReisHistoryToEEP((ereis_t*) &Ram.LastReis);
-                    Ram.InitNewReis();
-				}
-				ResetErrorsInEEP();
-                SaveState30ToEEP_Async();		
-			}            
-		}
-		break;
-		case CMD_BEACON:
-		if (Com.Count == HEADER_LEN + 4 + CRC_LEN)
-		{
-			Clock.resetTik();
-			workData.time = *(uint32_t*)(&Com.buf[DATA_POS]);
-			// ведущий модуль уже заработал если данный модуль еще спит то нужно также переходить в работу
-			if (workData.AppState != APP_WORK)
-			{
-				workData.AppState = APP_WORK;
-				WakeUp();
-				Ram.ResetPageBase();
-			}
-		}
-		break;
+                    if (Ram.startClear()) {
+                        Clock.resetTik();
+                        workData.time = wait;
+                        if (Com.Count == HEADER_LEN + 8 + CRC_LEN)
+                            workData.rtc = *(uint32_t*) &Com.buf[DATA_POS+4];
+                        logger.start_new_record();
+                        logger.write_StartDelayTime(workData.rtc);
+                        workData.AppState = APP_DELAY;
+                        SaveState30ToEEP_Async();
+                        wdt_enable(WDTO_N);
+                    }
+                }
+            } else if (workData.AppState == APP_DELAY && Ram.hasWriteCursor()) {
+                Clock.resetTik();
+                workData.time = wait;
+                SaveState30ToEEP_Async();
+            }
+        }
+        break;
+        case CMD_BEACON:
+        if (Com.Count == HEADER_LEN + 4 + CRC_LEN &&
+            (workData.AppState == APP_WORK ||
+             (workData.AppState == APP_DELAY && Ram.ResetPageBase())))
+        {
+            Clock.resetTik();
+            workData.time = *(int32_t*) &Com.buf[DATA_POS];
+            if (workData.AppState != APP_WORK) {
+                workData.AppState = APP_WORK;
+                WakeUp();
+                SaveState30ToEEP_Async();
+            }
+        }
+        break;
 		case CMD_TURBO:
             Turbo.Set(Com.buf[DATA_POS]);
 		break;
@@ -471,12 +471,12 @@ static void RunCmd(void)
 			
 			if (from == 0) 
 			{
-                NAND_ReadModel(dptr);
+                nand_archive::readModel<flash_nand_t>(Ram, dptr);
 				Com.CRCSend(n+HEADER_LEN);
 			}
 			else if (from == 128)
 			{
-                NAND_ReadBadBlocks(dptr, n/2);
+                nand_archive::readBadBlocks(Ram, dptr, n/2);
 				Com.CRCSend(n+HEADER_LEN);
 			}
 			else if (from == 16)// eep_errors_t
@@ -487,6 +487,8 @@ static void RunCmd(void)
 			else if (from == 32) 
 			{
 				eep.Read(EEP_OFFSET_STATE30, dptr, n);
+                if (ArchiveReadSelected)
+                    memcpy(dptr, &Ram.LastReis, n < sizeof Ram.LastReis ? n : sizeof Ram.LastReis);
 				Com.CRCSend(n+HEADER_LEN);
 			}
 			else if (from == 64) 
@@ -518,21 +520,12 @@ static void RunCmd(void)
 //			buf_len_t n = Com.Count-(HEADER_LEN+2+CRC_LEN);
 			uint8_t* dptr = &Com.buf[DATA_POS+2];
 			if (from == 32)
-			{
-                uint16_t reis = *(uint16_t*) dptr;
-                
-                if (reis == 0)
-                {
-                    Ram.NAND_CheckFormat(); 
-                }
-                else 
-                {
-                    Ram.SetLastReis(reis);
-                    //  Ram.Restore((lastReisInfo_t*) &eep_save30.reis, sizeof(RamData_t), &workData.time);
-                }                   
-                eep.Save(EEP_OFFSET_STATE30, &Ram.LastReis, sizeof(lastReisInfo_t));
-                Com.CRCSend(HEADER_LEN);
-			}
+            {
+                if (workData.AppState != APP_IDLE || Com.Count != HEADER_LEN + 4 + CRC_LEN) break;
+                const uint16_t reis = *(uint16_t*)dptr;
+                ArchiveReadSelected = Ram.MountArchive() && (!reis || Ram.SetLastReis(reis));
+                if (ArchiveReadSelected) Com.CRCSend(HEADER_LEN);
+            }
             else if (from == 256)
             {
                if (Cart.ready()) 
@@ -579,15 +572,14 @@ static void RunCmd(void)
 				workData.AppState &= ~0x40;
 			}
 		break;
-		case CMD_ERAM_CLEAR:
-			if (*(uint32_t*)(&Com.buf[DATA_POS]) == 0x12345678)
-			{
-				Ram.NAND_Format();
-                _delay_ms(150);				
-				Com.CRCSend(HEADER_LEN+4);
-                Ram.NAND_CheckFormat();   
-			}
-		break;
+        case CMD_ERAM_CLEAR:
+            if (workData.AppState == APP_IDLE && Com.Count == HEADER_LEN + 4 + CRC_LEN &&
+                *(uint32_t*)(&Com.buf[DATA_POS]) == 0x12345678) {
+                ArchiveReadSelected = false;
+                wdt_disable();
+                if (Ram.NAND_Format()) Com.CRCSend(HEADER_LEN+4);
+            }
+        break;
 		case CMD_INFO:
 			Com.CRCSend(ReadMetaData(&Com.buf[DATA_POS], Com.buf[DATA_POS], (Com.Count == HEADER_LEN+1+2+2)? *(uint16_t*)(&Com.buf[DATA_POS+1]): 0)+HEADER_LEN);
 		break;
@@ -645,60 +637,25 @@ static void EmulateBadTest(void)
   
 int main(void)
 {
-    
-    do {
-        tstpin.IsOn() ?  tstpin.Off() : tstpin.On();
-        _delay_ms(150);	
-     } while (!Ram.NAND_Reset()); 
-        
-    if (Ram.NAND_IsNotFormatted()) 
-    {
-        Ram.NAND_Format();
-        _delay_ms(150);	
-    }
-    
     Ram.CallbackRegister(&cbNANDErr);
-
-    Ram.NAND_CheckFormat();    
-    
-//	StandBy(); должно быть поумолчанию
-    
-	if (eep_save30.State.AppState != APP_IDLE) // жопа	
-	{		
-		workData.time = eep_save30.State.time;
-		workData.rtc = eep_save30.State.rtc;        
-		
-		if (eep_save30.State.AppState == APP_DELAY)
-		{
-			workData.AppState = APP_DELAY;
-            Ram.InitNewReis();            
-		}
-		else if(eep_save30.State.AppState == APP_WORK)
-		{
-			workData.AppState = APP_WORK;
-			// восстановим последний кадр и состояние курсора записи из NAND
-			if (
-                    (Ram.Restore((lastReisInfo_t*) &eep_save30.reis, sizeof(RamData_t), &workData.time))
-                )                   
-                workData.rtc = eep_save30.State.rtc + workData.time-eep_save30.State.time;
-
-                // если неудачно то начнем новый рейс с сохраненного кадра 
-            else  
-                Ram.InitNewReis();
-
-		}
-		else
-		{
-			 // жопа полная				
-		}
-		
-        Ram.CheckReis((lastReisInfo_t*) &eep_save30.reis);
-		SaveResetInEEP(&workData.time);		
-		ResetFunction = 77;
-		
-	}
-	
-	LastKadrEEPChargeUpdate = workData.time - EEP_UPDATE_KADRS;
+    const bool archiveMounted = Ram.MountArchive();
+    const uint8_t savedState = eep_save30.State.AppState;
+    if (savedState == APP_DELAY || savedState == APP_WORK) {
+        workData.time = eep_save30.State.time;
+        workData.rtc = eep_save30.State.rtc;
+        if (archiveMounted && Ram.Restore((lastReisInfo_t*)&eep_save30.reis,
+                                           sizeof(RamData_t), &workData.time,
+                                           savedState == APP_DELAY)) {
+            workData.AppState = savedState;
+            workData.rtc += workData.time - eep_save30.State.time;
+        }
+        // On failure stay in read/service-only IDLE without overwriting saved state.
+        SaveResetInEEP(&workData.time);
+        ResetFunction = 77;
+    } else if (savedState == APP_SET_TIME || savedState == APP_CLEAR_RAM) {
+        Ram.archiveFault(NAND_BAD_RESTORE_2); // interrupted preparation, not permission to erase
+    }
+    LastKadrEEPChargeUpdate = workData.time - EEP_UPDATE_KADRS;
 	
 	Com.setRS485mode();
     Com.setFullDuplexmode();
@@ -787,30 +744,18 @@ int main(void)
 				case APP_IDLE:	
 						
 				break;					
-				case APP_SET_TIME:
-					if (!Ram.cleared()) 
-					{
-						Ram.startClear();
-					}
-					workData.AppState = APP_CLEAR_RAM;
-				break;
-					
-				case APP_CLEAR_RAM:					
-					if (Ram.checkReadReady()) 
-					{
-						workData.AppState = APP_DELAY;
-						SaveState30ToEEP_Async();					
-						wdt_enable(WDTO_N);
-					}
-				break;
+                case APP_SET_TIME:
+                case APP_CLEAR_RAM:
+                    workData.AppState = APP_IDLE;
+                    Ram.closeWriteCursor();
+                break;
 				case APP_DELAY:					
-					if (workData.time >= 0)
+					if (workData.time >= 0 && Ram.ResetPageBase())
 					{						
 						workData.AppState = APP_WORK;	
                         logger.write_StartWorkTime(workData.rtc);
 												
                         ResetFunction = 7;
-						Ram.ResetPageBase();
                         ResetFunction = 8;
 						SaveState30ToEEP_Async();					
                         ResetFunction = 9;												
