@@ -1,0 +1,278 @@
+﻿<html xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:array="http://www.w3.org/2005/xpath-functions/array" xmlns:map="http://www.w3.org/2005/xpath-functions/map" xmlns:math="http://www.w3.org/2005/xpath-functions/math">
+  <head>
+    <META http-equiv="Content-Type" content="text/html; charset=utf-8">
+  </head>
+  <body>
+    <div>        
+      device: <b style="color:teal">InclGK4</b><div style="margin-left: 16px"><small style="color:#923800">adr=3</small></div>
+      <div style="margin-left: 16px"><small style="color:#923800">info=05.02.2026 15:41:33  ADXL356.20 4points Poly</small></div>
+      <div style="margin-left: 16px"><small style="color:#923800">chip=6</small></div>
+      <div style="margin-left: 16px"><small style="color:#923800">serial=1</small></div>
+      <div style="margin-left: 16px"><small style="color:#923800">SupportUartSpeed=250</small></div>
+      <ul style="margin-top: 4px"><b style="color:blue" class="caret">Режим информации</b><small style="color:gray"><sub>     
+          sz: 111</sub></small><small style="color:#6CA2BB">
+          : offset=0
+          : global=0</small><ul class="nested">
+          <li>uint8_t<small style="color:gray"><sub>10</sub></small>
+          : <b style="color:green">автомат</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=0
+          : global=0</small></li>
+          <li>int32_t<small style="color:gray"><sub>32</sub></small>
+          : <b style="color:green">время</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=1
+          : global=1</small></li>
+          <li><b style="color:blue" class="caret">Inclin</b><small style="color:gray"><sub>INKLGK4     
+          sz: 80</sub></small><small style="color:#6CA2BB">
+          : offset=5
+          : global=5</small><ul class="nested">
+              <li><b style="color:blue" class="caret">accel_m</b><small style="color:gray"><sub>     
+          sz: 12</sub></small><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=0
+          : global=5</small><ul class="nested">
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">X</b>
+      = <b>0mG</b><small style="color:#6CA2BB">
+          : offset=0
+          : digits=10
+          : precision=1
+          : global=5</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Y</b>
+      = <b>0mG</b><small style="color:#6CA2BB">
+          : offset=4
+          : digits=10
+          : precision=1
+          : global=9</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Z</b>
+      = <b>0mG</b><small style="color:#6CA2BB">
+          : offset=8
+          : digits=10
+          : precision=1
+          : global=13</small></li>
+                </ul>
+              </li>
+              <li><b style="color:blue" class="caret">magnit_m</b><small style="color:gray"><sub>     
+          sz: 12</sub></small><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=12
+          : global=17</small><ul class="nested">
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">X</b>
+      = <b>0nT</b><small style="color:#6CA2BB">
+          : offset=0
+          : digits=10
+          : precision=1
+          : global=17</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Y</b>
+      = <b>0nT</b><small style="color:#6CA2BB">
+          : offset=4
+          : digits=10
+          : precision=1
+          : global=21</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Z</b>
+      = <b>0nT</b><small style="color:#6CA2BB">
+          : offset=8
+          : digits=10
+          : precision=1
+          : global=25</small></li>
+                </ul>
+              </li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">gk_m</b>
+      = <b>0мкР</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=2
+          : offset=24
+          : global=29</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">отклонитель</b>
+      = <b>0grad</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=28
+          : global=33</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">зенит</b>
+      = <b>0grad</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=2
+          : offset=32
+          : global=37</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">азимут</b>
+      = <b>0grad</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=36
+          : global=41</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">маг_отклон</b>
+      = <b>0grad</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=40
+          : global=45</small></li>
+              <li>uint16_t<small style="color:gray"><sub>20</sub></small>
+          : <b style="color:green">амплит_accel</b>
+      = <b>0mG</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=0
+          : offset=44
+          : global=49</small></li>
+              <li>uint16_t<small style="color:gray"><sub>20</sub></small>
+          : <b style="color:green">амплит_magnit</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=0
+          : offset=46
+          : global=51</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">маг_наклон</b>
+      = <b>0grad</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=1
+          : offset=48
+          : global=53</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">T</b>
+      = <b>0grad.C</b><small style="color:#6CA2BB">
+          : digits=10
+          : precision=3
+          : offset=52
+          : global=57</small></li>
+              <li><b style="color:blue" class="caret">accel</b><small style="color:gray"><sub>     
+          sz: 12</sub></small><small style="color:#6CA2BB">
+          : offset=56
+          : global=61</small><ul class="nested">
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">X</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=0
+          : global=61</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Y</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=4
+          : global=65</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Z</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=8
+          : global=69</small></li>
+                </ul>
+              </li>
+              <li><b style="color:blue" class="caret">magnit</b><small style="color:gray"><sub>     
+          sz: 12</sub></small><small style="color:#6CA2BB">
+          : offset=68
+          : global=73</small><ul class="nested">
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">X</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=0
+          : global=73</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Y</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=4
+          : global=77</small></li>
+                  <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Z</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=8
+          : global=81</small></li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+          <li><b style="color:blue" class="caret">ГК</b><small style="color:gray"><sub>GK1     
+          sz: 2</sub></small><small style="color:#6CA2BB">
+          : offset=85
+          : global=85</small><ul class="nested">
+              <li>uint16_t<small style="color:gray"><sub>20</sub></small>
+          : <b style="color:green">гк</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : offset=0
+          : global=85</small></li>
+            </ul>
+          </li>
+          <li><b style="color:blue" class="caret">charge</b><small style="color:gray"><sub>     
+          sz: 24</sub></small><small style="color:#6CA2BB">
+          : offset=87
+          : global=87</small><ul class="nested">
+              <li>uint8_t<small style="color:gray"><sub>10</sub></small>
+          : <b style="color:green">status</b>
+      = <b>0</b><small style="color:#6CA2BB">
+          : readonly=
+          : offset=0
+          : global=87</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Израсходованная_емкость</b>
+      = <b>0Ah</b><small style="color:#6CA2BB">
+          : color=2130706687
+          : digits=10
+          : precision=7
+          : offset=1
+          : global=88</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Оставшаяся_емкость</b>
+      = <b>0Ah</b><small style="color:#6CA2BB">
+          : color=2130706687
+          : readonly=
+          : digits=5
+          : precision=2
+          : offset=5
+          : global=92</small></li>
+              <li>uint8_t<small style="color:gray"><sub>10</sub></small>
+          : <b style="color:green">Ресурс</b>
+      = <b>0%</b><small style="color:#6CA2BB">
+          : readonly=
+          : color=2130706687
+          : offset=9
+          : global=96</small></li>
+              <li>uint16_t<small style="color:gray"><sub>20</sub></small>
+          : <b style="color:green">Осталось_часов</b>
+      = <b>0h</b><small style="color:#6CA2BB">
+          : readonly=
+          : color=2130706687
+          : offset=10
+          : global=97</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Температура</b>
+      = <b>0C</b><small style="color:#6CA2BB">
+          : color=2132803328
+          : readonly=
+          : digits=5
+          : precision=1
+          : offset=12
+          : global=99</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Напряжение_батареи</b>
+      = <b>0V</b><small style="color:#6CA2BB">
+          : readonly=
+          : digits=5
+          : precision=2
+          : offset=16
+          : global=103</small></li>
+              <li>float<small style="color:gray"><sub>34</sub></small>
+          : <b style="color:green">Ток</b>
+      = <b>0mA</b><small style="color:#6CA2BB">
+          : readonly=
+          : digits=5
+          : precision=1
+          : offset=20
+          : global=107</small></li>
+            </ul>
+          </li>
+        </ul>
+      </ul>
+    </div>
+  </body>
+</html>

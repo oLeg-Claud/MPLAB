@@ -1,0 +1,71 @@
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+*.lss
+
+#my
+VSC/
+tst*/
+.generated_files/
+build/
+_build/
+out/
+cmake/
+debug/
+dist/
+queuelogs/
+
+!h2meta.exe
+<<<<<<< HEAD
+!user.cmake
+=======
+!cmake/*/*/user.cmake
+>>>>>>> 6ef267f76b54acc67c1cba9dc90e450a0ea66be0
+
+*/*.log
+*/*.inx
+*/*.bin
+
+*.mc3
+*.yml
+# MPLAB X local and generated output
+**/nbproject/private/
+**/nbproject/Makefile-local-*.mk
+**/build/
+**/dist/
+**/__pycache__/
+*.pyc
+*.bin
+*.hex
+*.elf
+*.map
+*.lss
