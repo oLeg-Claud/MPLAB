@@ -21,12 +21,19 @@ static void testSpi(){
             Journal<Dev> original(d);
             Header h={};
             Record record={};
-            assert(original.mount() && original.open(h) && h.session==1);
+            assert(!original.mount(false) && original.failed && !original.open(h) && !Nor::writes);
+            assert(original.mount(true) && original.open(h) && h.session==1);
+            const auto before=std::vector<uint8_t>(Nor::memory.begin(),Nor::memory.begin()+256);
+            Nor::readAllFF=true;
+            Journal<Dev> rejected(d);
+            assert(!rejected.mount(false) && rejected.failed && !rejected.open(h) && Nor::writes==1);
+            assert(std::equal(before.begin(),before.end(),Nor::memory.begin()));
+            Nor::readAllFF=false;
             for(record.sample=1;record.sample<=40;++record.sample) assert(original.append(record));
             original.close();
             Dev reboot;
             Journal<Dev> resumed(reboot);
-            assert(reboot.detect() && resumed.mount() && resumed.open(h) && h.session==2);
+            assert(reboot.detect() && resumed.mount(false) && resumed.open(h) && h.session==2);
             assert(!memcmp(Nor::memory.data(),"GZ02",4));
         }
         const uint32_t before=Nor::writes;
@@ -56,6 +63,11 @@ template<unsigned N> struct Fake {
         assert(i<N);
         for(unsigned k=0;k<256;++k) if(b[i*256+k]!=255) return false;
         return true;
+    }
+    bool blankChecked(unsigned i,bool& empty){if(i>=Pages)return false;empty=blank(i);return true;}
+    bool readChecked(unsigned i,void* p,uint16_t n,uint8_t off=0){
+        if(i*256+off+n>b.size())return false;
+        read(i,p,n,off);return true;
     }
     void read(unsigned i,void* p,uint16_t n,uint8_t off=0){
         assert(i*256+off+n<=b.size()); memcpy(p,b.data()+i*256+off,n);
@@ -139,7 +151,7 @@ int main(int argc,char** argv){
     assert(l.receive(r,70000,Full,15,100).status&NoAge);
     Header h={};
     for(unsigned stage=0;stage<3;stage++) for(unsigned n=0;n<=256;n++){
-        Fake<12> f; Journal<Fake<12>> j(f); assert(j.mount());
+        Fake<12> f; Journal<Fake<12>> j(f); assert(j.mount(true));
         if(stage){
             assert(j.open(h));
             for(d.sample=1;d.sample<=7;d.sample++) assert(j.append(d));
@@ -150,25 +162,25 @@ int main(int argc,char** argv){
             for(;d.sample<=10;d.sample++) assert(j.append(d));
             assert(j.append(d)==(n==256));
         } else {
-            Journal<Fake<12>> k(f);assert(k.mount());
+            Journal<Fake<12>> k(f);assert(k.mount(true));
             assert(k.open(h)==(n==256));
         }
         f.cut=256;
         Journal<Fake<12>> m(f);
         const unsigned prefix=(stage?3:0)+(n!=0);
         const auto cutImage=f.b;
-        assert(m.mount() && m.next==prefix && m.open(h));
+        assert(m.mount(true) && m.next==prefix && m.open(h));
         assert(m.session==1+(stage!=0)+(stage!=1&&n>=64));
         assert(!memcmp(f.b.data(),before.data(),(stage?3:0)*256));
         assert(!memcmp(f.b.data(),cutImage.data(),prefix*256));
     }
     // Cover all 64 possible packing phases and partial final pages.
     for(unsigned n=0;n<=128;++n) for(bool stop:{false,true}){
-        Fake<64> f;Journal<Fake<64>> j(f); assert(j.mount() && j.open(h));
+        Fake<64> f;Journal<Fake<64>> j(f); assert(j.mount(true) && j.open(h));
         for(d.sample=1;d.sample<=n;d.sample++)assert(j.append(d));
         if(stop)j.close();
         assert(j.next==1+(n*76+(stop?255:0))/256);
-        Journal<Fake<64>> k(f);assert(k.mount() && k.open(h) && h.session==2);
+        Journal<Fake<64>> k(f);assert(k.mount(true) && k.open(h) && h.session==2);
         for(unsigned i=0;i<(stop?n:(n*76/256*256/76));++i){
             Record v;memcpy(&v,f.b.data()+256+76*i,76);
             assert(k.validPage(v) && v.sample==i+1 && v.session==1);
@@ -183,14 +195,14 @@ int main(int argc,char** argv){
     d.sample=2;d.quality=GammaWindow;d.gamma=40;d.gammaTicks=8192;d.gammaK=.25f;
     d.crc=crc32(&d,60);d.windowCRC=crc32(&d,72);
     memcpy(legacy.b.data()+512,&d,76);
-    Journal<Fake<12>> mix(legacy);assert(mix.mount() && mix.open(h) && mix.session==2);
+    Journal<Fake<12>> mix(legacy);assert(mix.mount(true) && mix.open(h) && mix.session==2);
     for(d.sample=1;d.sample<=15;++d.sample) assert(mix.append(d));
     mix.close();legacy.dump("dist/zts/mixed.raw");
-    Journal<Fake<12>> again(legacy);assert(again.mount() && again.open(h) && h.session==3);
+    Journal<Fake<12>> again(legacy);assert(again.mount(true) && again.open(h) && h.session==3);
     Fake<12> broken; Journal<Fake<12>> bj(broken);d.sample=1;
-    assert(bj.mount()&&bj.open(h)&&bj.append(d)&&!bj.append(d)&&bj.failed);
+    assert(bj.mount(true)&&bj.open(h)&&bj.append(d)&&!bj.append(d)&&bj.failed);
     Fake<12> foreign;foreign.b[0]=0;Journal<Fake<12>> old(foreign);
-    assert(!old.mount()&&old.failed&&!old.open(h));
+    assert(!old.mount(true)&&old.failed&&!old.open(h));
     puts("PASS protocol, CRC, 771 cuts, 258 stop/reset cases, mixed v1/v2, duplicates and foreign flash");
     testCapacity<131072>(argc>=2?argv[1]:nullptr);
     testCapacity<262144>(argc>=3?argv[2]:nullptr);
@@ -198,12 +210,12 @@ int main(int argc,char** argv){
 template<unsigned N> static void testCapacity(const char* path) {
     Header h={}; Record d={}; d.quality=GammaWindow;d.gammaK=25;d.gammaTicks=16384;
     Fake<N> f;Journal<Fake<N>> j(f);
-    assert(j.mount() && j.open(h));
+    assert(j.mount(true) && j.open(h));
     unsigned capacity=(N-1)*256/76;
     for(d.sample=1;d.sample<=capacity;++d.sample) {
         if(d.sample==((0x2000000UL-256)/76)+5) {
             Journal<Fake<N>> cross(f);
-            assert(cross.mount() && cross.next==j.next && cross.next>131072);
+            assert(cross.mount(true) && cross.next==j.next && cross.next>131072);
             assert(j.percent()==50);
         }
         assert(!j.full() && j.percent()<100 && j.append(d));
@@ -211,7 +223,7 @@ template<unsigned N> static void testCapacity(const char* path) {
     assert(j.full() && !j.append(d) && j.percent()==100 && j.status()==Full);
     j.close();
     Journal<Fake<N>> reboot(f);
-    assert(!reboot.mount() && reboot.full() && !reboot.failed && !reboot.open(h));
+    assert(!reboot.mount(true) && reboot.full() && !reboot.failed && !reboot.open(h));
     for(unsigned i=0;i<capacity;++i){
         Record v;memcpy(&v,f.b.data()+256+i*76,76);
         assert(reboot.validPage(v) && v.sample==i+1 && v.session==1);
@@ -222,15 +234,15 @@ template<unsigned N> static void testCapacity(const char* path) {
         Fake<262144> wide;
         memcpy(wide.b.data(),f.b.data(),f.b.size());
         Journal<Fake<262144>> upgraded(wide);
-        assert(upgraded.mount() && upgraded.percent()==50 && upgraded.next==131072);
+        assert(upgraded.mount(true) && upgraded.percent()==50 && upgraded.next==131072);
         assert(upgraded.open(h) && h.session==2 && h.page==131072);
         d.sample=1;assert(upgraded.append(d));upgraded.close();
         Journal<Fake<262144>> after(wide);
-        assert(after.mount() && after.next==131074 && after.open(h) && h.session==3);
+        assert(after.mount(true) && after.next==131074 && after.open(h) && h.session==3);
         assert(!memcmp(f.b.data(),wide.b.data(),f.b.size()));
         memset(wide.b.data()+0x1ffff00,255,256);
         Journal<Fake<262144>> gap(wide);
-        assert(!gap.mount() && gap.failed);
+        assert(!gap.mount(true) && gap.failed);
         puts("PASS migration from full 32 MiB to 64 MiB, no lower-half changes, gap rejected");
     }
     uint8_t last[256];
@@ -241,7 +253,7 @@ template<unsigned N> static void testCapacity(const char* path) {
         memset(edge+cut,255,256-cut);
         const bool written=!f.blank(f.Pages-1);
         Journal<Fake<N>> restart(f);
-        assert(restart.mount()==!written && !restart.failed);
+        assert(restart.mount(true)==!written && !restart.failed);
         assert(restart.full()==written && restart.next==f.Pages-!written);
         assert(restart.open(h)==!written);
         if(!written)assert(h.session==2 && h.page==f.Pages-1 && restart.full());

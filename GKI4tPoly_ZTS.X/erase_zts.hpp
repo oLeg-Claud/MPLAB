@@ -2,15 +2,20 @@
 // Service only. EEPROM 16..27 = errors, 32..62 = battery snapshot.
 // Persist intent before CE. Never reissue CE automatically after a reset.
 static const uint8_t eraseOffset=28, eraseError=5;
+enum ArchiveMarker { NoMarker=0xff, ErasePending=0xa6, EmptyAuthorized=0x69, FirstHeaderPending=0x96 };
 static uint32_t eraseStarted, checkedPages;
 static bool verifying;
 static uint8_t eraseReason;
-static bool eraseMarker(bool set) {
-    uint8_t b=set ? 0xa6 : 0xff;
+static bool setArchiveMarker(uint8_t b) {
     if(!eep.SaveBytes(eraseOffset,&b,1)) return false;
     uint8_t check=0;
     eep.Read(eraseOffset,&check,1);
     return b==check;
+}
+static uint8_t archiveMarker() {
+    uint8_t b=0;
+    eep.Read(eraseOffset,&b,1);
+    return b;
 }
 static void eraseFailed(uint8_t why) {
     eraseReason=why;
@@ -26,11 +31,33 @@ static void beginCheck() {
     verifying=false;
 }
 static void mountStorage() {
-    uint8_t b=0;
-    eep.Read(eraseOffset,&b,1);
-    if(b==0xa6) beginCheck();
-    else if(storage.detect()) journal.mount();
-    else { journal.failed=true; eraseReason=3; }
+    const uint8_t marker=archiveMarker();
+    if(marker==ErasePending) { beginCheck(); return; }
+    if(marker!=NoMarker && marker!=EmptyAuthorized && marker!=FirstHeaderPending) {
+        eraseFailed(1); return;
+    }
+    if(!storage.detect()) { journal.failed=true; eraseReason=3; return; }
+    if(marker==EmptyAuthorized) {
+        if(!journal.mount(true) || journal.next) eraseFailed(10);
+        return;
+    }
+    journal.mount(false);
+    if(journal.failed) { eraseReason=10; return; }
+    // Only a proven existing header can discharge a pending first write.
+    if(marker==FirstHeaderPending && !setArchiveMarker(NoMarker)) eraseFailed(1);
+}
+static bool reserveFirstHeader() {
+    if(archiveMarker()!=EmptyAuthorized || !setArchiveMarker(FirstHeaderPending)) {
+        eraseFailed(1);
+        return false;
+    }
+    return true;
+}
+static bool acknowledgeFirstHeader() {
+    if(setArchiveMarker(NoMarker)) return true;
+    eraseFailed(1);
+    journal.close();
+    return false;
 }
 static bool eraseCommand(const uint8_t* p,uint16_t n) {
     if(p[0]!=(CMD_ERAM_CLEAR)) return false;
@@ -43,7 +70,10 @@ static bool eraseCommand(const uint8_t* p,uint16_t n) {
     if(!storage.detect()) { eraseFailed(3); return true; }
     const uint8_t pre=storage.preflight();
     if(pre) { eraseFailed(pre); return true; }
-    if(!eraseMarker(true)) { eraseFailed(1); return true; }
+    bool empty;
+    if(!storage.blankChecked(0,empty) || !storage.blankChecked(storage.Pages/2,empty) ||
+       !storage.blankChecked(storage.Pages-1,empty)) { eraseFailed(9); return true; }
+    if(!setArchiveMarker(ErasePending)) { eraseFailed(1); return true; }
     const uint8_t why=storage.beginErase();
     if(why) eraseFailed(why);
     else beginCheck();
@@ -58,11 +88,13 @@ static void serviceErase() {
         verifying=true;
     }
     // One page per loop leaves UART service available throughout verification.
-    if(!storage.blank(checkedPages++)) { eraseFailed(9); return; }
+    bool empty;
+    if(!storage.blankChecked(checkedPages,empty) || !empty) { eraseFailed(9); return; }
+    ++checkedPages;
     if(checkedPages==storage.Pages) {
         verifying=false;
-        if(!storage.identified() || !journal.mount() || journal.next ||
-           !eraseMarker(false)) { eraseFailed(10); return; }
+        if(!storage.identified() || !journal.mount(true) || journal.next ||
+           !setArchiveMarker(EmptyAuthorized)) { eraseFailed(10); return; }
         workData.AppState=APP_IDLE;
         workData.time=0;
     }

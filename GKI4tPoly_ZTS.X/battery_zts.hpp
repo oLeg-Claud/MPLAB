@@ -97,7 +97,15 @@ static void stopSession() {
     StandBy(true); // release BATON only after all writes
 }
 
-static void startSession() {
+#include "erase_zts.hpp"
+static bool startSession() {
+    if(!journal.canOpen()) return false;
+    const bool firstHeader=journal.next==0;
+    if(firstHeader && !reserveFirstHeader()) return false;
+    zts::Header h={};
+    fillHeader(h);
+    if(!journal.open(h)) return false;
+    if(firstHeader && !acknowledgeFirstHeader()) return false;
     batteryCycles=0;
     active=true;
     gammaWindow.started=false;
@@ -107,13 +115,10 @@ static void startSession() {
     completeWindow=accReady=magReady=false;
     WakeUp();
     wdt_enable(WDTO_N);
-    zts::Header h={};
-    fillHeader(h);
-    journal.open(h);
     saveBattery();
+    return true;
 }
 
-#include "erase_zts.hpp"
 static bool consumeRunCommand(uint16_t len) {
     // Also handle a packet dispatched directly, ahead of ALL mode filters.
     if(Com.buf[0]==(CMD_BOOT)) {
@@ -146,8 +151,12 @@ static bool consumeRunCommand(uint16_t len) {
         const uint32_t now=ticksNow();
         const uint32_t firstTick=now-((ztsMillis()-t)*125UL/16);
         if(first) {
+            if(!startSession()) {
+                // Retain communication long enough to return the failure status.
+                TestModeTimer=5;
+                return true;
+            }
             phase.start(firstTick,t);
-            startSession();
         } else {
             phase.observe(now,t,rsp.age,!clockFault && (rsp.status&zts::Valid) &&
                           !(rsp.status&(zts::Warm|zts::NoAge|zts::Repeat)),firstTick);

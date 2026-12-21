@@ -619,7 +619,7 @@ static void publish() {
     memcpy(d.mag,&workData.dat.magnit,12);
     d.temp=v.temp; gammaWindow.store(d);
     linkZts.stamp(d);
-    journal.append(d);
+    if(!journal.append(d) && journal.failed) stopSession();
 }
 
 static void RunCmd(void) {

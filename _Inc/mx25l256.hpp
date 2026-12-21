@@ -92,7 +92,8 @@ public:
     bool detect() {
         if(!ready()) return false;
         const uint32_t id=chipId();
-        if(chipId()!=id || (Pages && id!=jedec)) return false;
+        if(!(id>>16) || (id>>16)==255 || !uint8_t(id) || uint8_t(id)==255 ||
+           chipId()!=id || (Pages && id!=jedec)) return false;
         jedec=id;
         Pages=pagesFor(id);
         return true;
@@ -134,16 +135,43 @@ public:
         readBytes(a,dst,size);
         return true;
     }
-    bool blank(uint32_t page) {
-        if(page>=Pages) return false;
-        uint8_t buf[64];
-        for(uint16_t off=0;off<256;off+=64) {
-            readBytes((page<<8)+off,buf,64);
-            for(uint8_t j=0;j<64;j++) if(buf[j]!=0xff) return false;
+    // Init and write decisions must distinguish an unreadable page from a blank one.
+    bool responsive() const { return !(status()&1) && identified() && !(status()&1); }
+
+    bool readChecked(uint32_t page,void* dst,uint16_t size,uint8_t off=0) {
+        if(!responsive() || !read(page,dst,size,off)) return false;
+        uint8_t check[32];
+        uint32_t a=(page<<8)+off;
+        const uint8_t* p=(const uint8_t*)dst;
+        for(uint16_t i=0;i<size;i+=sizeof check) {
+            const uint8_t n=size-i<sizeof check ? uint8_t(size-i) : sizeof check;
+            readBytes(a+i,check,n);
+            if(memcmp(p+i,check,n)) return false;
         }
+        return responsive();
+    }
+
+    bool blankChecked(uint32_t page,bool& blankPage) {
+        if(page>=Pages || !responsive()) return false;
+        uint8_t first[32],again[32];
+        bool empty=true;
+        for(uint16_t off=0;off<256 && empty;off+=sizeof first) {
+            const uint32_t a=(page<<8)+off;
+            readBytes(a,first,sizeof first);
+            readBytes(a,again,sizeof again);
+            if(memcmp(first,again,sizeof first)) return false;
+            for(uint8_t i=0;i<sizeof first;++i) if(first[i]!=255) { empty=false; break; }
+        }
+        if(!responsive()) return false;
+        blankPage=empty;
         return true;
     }
-    // Archive writers check blank before PP and verify the result after PP.
+
+    bool blank(uint32_t page) {
+        bool empty;
+        return blankChecked(page,empty) && empty;
+    }
+
     bool program(uint32_t page,const void* src,uint16_t size) {
         if(page>=Pages || !src || !size || size>256 || preflight() || !enableWrite()) return false;
         address(Program4B,page<<8);
@@ -151,27 +179,61 @@ public:
         Bus::finish();
         return ready() && !(status()&3);
     }
-    // Generated A1 tag: two little-endian bytes, possibly in different replies.
+    // Locate RamSize (A1 + uint16_t LE) in the generated metadata trailer.
+    // GGKP format ends with A1 lo hi 82 07 <EEP structure index> 83.
+    // Do not scan for A1 alone: this byte can also occur in other fields.
+    template<size_t N> static bool findRamSize(const uint8_t (&meta)[N],
+                                               uint16_t& valuePos) {
+        if(N<7 || N>65535UL) return false;
+        const uint16_t p=uint16_t(N-7);
+#ifdef __AVR__
+        if(pgm_read_byte(meta+p)!=0xa1 ||
+           pgm_read_byte(meta+p+3)!=0x82 ||
+           pgm_read_byte(meta+p+4)!=0x07 ||
+           pgm_read_byte(meta+p+6)!=0x83) return false;
+#else
+        if(meta[p]!=0xa1 || meta[p+3]!=0x82 ||
+           meta[p+4]!=0x07 || meta[p+6]!=0x83) return false;
+#endif
+        valuePos=p+1;
+        return true;
+    }
+
+    // CMD_INFO: copy requested metadata chunk and replace RamSize in MiB.
+    // Source cmetaAll is never modified. Both bytes may be requested separately.
     template<size_t N> uint8_t readMetadata(uint8_t* dst,uint8_t n,uint16_t from,
                                            const uint8_t (&meta)[N]) {
-        if(N<7) return 0;
-        if(!n || from>=N) return 0;
+        if(!dst || !n || from>=N) return 0;
+        uint16_t valuePos;
+        if(!findRamSize(meta,valuePos)) return 0;
         const uint8_t take=n>N-from ? uint8_t(N-from) : n;
+        const uint32_t end=uint32_t(from)+take;
+        const bool overlap=from<=valuePos+1 && end>valuePos;
+        uint16_t sizeMiB=0;
+        if(overlap) {
+            // Validate physical Flash at the time its size is requested.
+            // Never send a guessed size for an unsupported or invalid ID.
+            if(!detect()) return 0;
+            switch(jedec) {
+                case 0xc22019UL: // MX25L25635F
+                case 0xc2201aUL: // MX25L51245G
+                case 0xc8471aUL: // GD25B512, as specified by this driver
+                    sizeMiB=uint16_t(capacity()>>20);
+                    break;
+                default: return 0;
+            }
+        }
         memset(dst,0,n);
 #ifdef __AVR__
         memcpy_P(dst,meta+from,take);
-        const uint8_t tag=pgm_read_byte(meta+N-7);
 #else
         memcpy(dst,meta+from,take);
-        const uint8_t tag=meta[N-7];
 #endif
-        if(tag==0xa1) {
-            for(uint8_t i=0;i<2;i++) {
-                const uint16_t pos=N-6+i;
-                if(from<=pos && pos-from<take) {
-                    ensure();
-                    dst[pos-from]=uint8_t((Pages>>12)>>(8*i));
-                }
+        if(overlap) {
+            for(uint8_t i=0;i<2;++i) {
+                const uint16_t pos=valuePos+i;
+                if(from<=pos && pos-from<take)
+                    dst[pos-from]=uint8_t(sizeMiB>>(8*i));
             }
         }
         return n;
@@ -214,7 +276,7 @@ template<class Bus> class Buffered : public FlashDriver<Bus> {
            !Base::program(index,page,256)) return false;
         uint8_t check[64];
         for(uint16_t off=0;off<256;off+=64) {
-            if(!Base::read(index,check,64,uint8_t(off)) || memcmp(check,page+off,64))
+            if(!Base::readChecked(index,check,64,uint8_t(off)) || memcmp(check,page+off,64))
                 return false;
         }
         base+=256;
@@ -243,7 +305,7 @@ template<class Bus> class Buffered : public FlashDriver<Bus> {
         return true;
     }
 public:
-    Buffered():base(0),used(0),blocked(false),clearState(Idle){}
+    Buffered():base(0),used(0),blocked(true),clearState(Idle){}
     void ResetPageBase() { base=0; used=0; blocked=false; }
     void SetWritePage(uint8_t* addr) {
         uint32_t a;
@@ -280,54 +342,86 @@ public:
     bool Restore(uint16_t len,uint32_t* lastKadr) {
         blocked=true;
         if(!lastKadr || len<4 || len>255 || clearState!=Idle || !Base::detect()) return false;
-        // EEPROM can be ahead of flash (uncommitted tail) or far behind.
-        // Locate the first erased page of the contiguous archive.
+        bool empty;
         uint32_t lo=0,hi=Base::Pages;
         while(lo<hi) {
             const uint32_t mid=lo+(hi-lo)/2;
-            if(Base::blank(mid)) hi=mid;
-            else lo=mid+1;
+            if(!Base::blankChecked(mid,empty)) return false;
+            if(empty) hi=mid; else lo=mid+1;
         }
-        if(!Base::identified() || (lo && Base::blank(0)) ||
-           (!lo && !Base::blank(Base::Pages-1))) return false;
-        base=lo<<8;
-        const uint32_t slots=base/len;
-        // CMD_BEACON can set a nonzero initial counter. Recover time from
-        // the actual header, not from its physical slot number.
-        uint32_t number=0;
-        if(slots) {
-            const uint32_t a=(slots-1)*len;
-            if(!Base::read(a>>8,&number,4,uint8_t(a)) || number==0xffffffffUL) return false;
+        // Erased-looking storage never authorizes an implicit new run after reset.
+        if(!lo || !Base::blankChecked(0,empty) || empty ||
+           !Base::blankChecked(lo-1,empty) || empty) return false;
+        if(lo<Base::Pages && (!Base::blankChecked(lo,empty) || !empty)) return false;
+        if(lo+1<Base::Pages && (!Base::blankChecked(lo+1,empty) || !empty)) return false;
+        if(Base::Pages>0x20000UL && lo>0x20000UL &&
+           (!Base::blankChecked(0x1ffffUL,empty) || empty ||
+            !Base::blankChecked(0x20000UL,empty) || empty)) return false;
+        const uint32_t end=lo<<8;
+        const uint32_t slots=end/len;
+        if(!slots) return false;
+        uint32_t firstFrame,number;
+        if(!Base::readChecked(0,&firstFrame,4) || firstFrame>0x7fffffffUL) return false;
+        const uint32_t last=(slots-1)*len;
+        if(!Base::readChecked(last>>8,&number,4,uint8_t(last)) ||
+           number>0x7fffffffUL) return false;
+        uint16_t repair=0;
+        const uint16_t prefix=uint16_t(end%len);
+        if(end<Base::capacity() && prefix) {
+            // Never synthesize missing bytes of a frame number following a power cut.
+            if(prefix<4) return false;
+            const uint32_t a=end-prefix;
+            uint32_t partial;
+            if(!Base::readChecked(a>>8,&partial,4,uint8_t(a)) ||
+               partial>0x7fffffffUL) return false;
+            number=partial;
+            repair=len-prefix;
         }
-        used=0;
-        const uint16_t prefix=uint16_t(base%len);
-        if(base<Base::capacity() && prefix) {
-            // A split record lost its RAM tail. Reserve that slot; never
-            // program a committed page again or shift subsequent records.
-            ++number;
-            const uint32_t a=base-prefix;
-            const uint8_t bytes=prefix<4 ? uint8_t(prefix) : 4;
-            if(!Base::read(a>>8,&number,bytes,uint8_t(a)) || number==0xffffffffUL)
-                return false;
-            used=len-prefix;
-            memset(page,0xff,used);
-            if(bytes<4) memcpy(page,((uint8_t*)&number)+bytes,4-bytes);
-        }
-        if(!Base::identified()) return false;
+        if(!number || firstFrame>number || !Base::responsive()) return false;
+        base=end;
+        used=repair;
+        if(used) memset(page,0xff,used);
         *lastKadr=number;
         blocked=false;
         return true;
     }
 
-    // Fast legacy startup check. It is not a full blank check: always
-    // check each destination page before PP. ZTS verifies the entire chip.
-    bool cleared() {
-        if(!Base::detect() || !Base::blank(0) || !Base::blank(Base::Pages/2) ||
-           !Base::blank(Base::Pages-1) || !Base::identified()) return false;
+    // Only the operator-command path calls this; uncertainty must not turn into erase.
+    bool prepareClear() {
+        blocked=true;
+        clearState=ClearFailed;
+        bool empty;
+        if(!inspectClear(empty)) return false;
+        if(!empty) return startClear();
         clearState=Idle;
         return true;
     }
+
+    bool beginAuthorizedEmpty() {
+        blocked=true;
+        if(!cleared()) return false;
+        ResetPageBase();
+        return true;
+    }
+
+    bool cleared() {
+        bool empty;
+        if(!inspectClear(empty) || !empty) return false;
+        clearState=Idle;
+        return true;
+    }
+
+    bool inspectClear(bool& empty) {
+        if(!Base::detect()) return false;
+        bool first,middle,last;
+        if(!Base::blankChecked(0,first) || !Base::blankChecked(Base::Pages/2,middle) ||
+           !Base::blankChecked(Base::Pages-1,last)) return false;
+        empty=first && middle && last;
+        return true;
+    }
+
     bool startClear() {
+        blocked=true;
         if(!Base::ensure() || Base::beginErase()) {
             clearState=ClearFailed;
             return false;
@@ -342,7 +436,6 @@ public:
                 clearState=ClearFailed;
                 return false;
             }
-            ResetPageBase();
         }
         return true;
     }

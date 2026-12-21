@@ -490,17 +490,18 @@ static void RunCmd(void)
 		}
 		break;
 		case CMD_BEACON:
-		if (Com.Count == HEADER_LEN + 4 + CRC_LEN)
+		if (Com.Count == HEADER_LEN + 4 + CRC_LEN &&
+		    (workData.AppState == APP_WORK || workData.AppState == APP_DELAY))
 		{
+			const bool delayed = workData.AppState == APP_DELAY;
+			if (delayed && !Ram.beginAuthorizedEmpty()) {
+				workData.AppState = APP_IDLE;
+				StandBy(true);
+				break;
+			}
 			Clock.resetTik();
 			workData.time = *(uint32_t*)(&Com.buf[DATA_POS]);
 			// ведущий модуль уже заработал если данный модуль еще спит то нужно также переходить в работу
-			if (workData.AppState != APP_WORK)
-			{
-				workData.AppState = APP_WORK;
-				//Incl.on();
-				Ram.ResetPageBase();
-			}
 		}
 		break;
 		case CMD_TURBO:		
@@ -675,12 +676,18 @@ int main(void)
 		}
 		else if(eep_kadr_charge.kadr.AppState == APP_WORK)
 		{
-			workData.AppState = APP_WORK;
-			StandBy(false);
-		
-			// восстановим последний кадр из памяти
-			uint32_t* pk = (uint32_t*) &lastKadr;
-			Ram.Restore(sizeof(RamData_t), pk);
+			uint32_t recovered;
+			if (Ram.Restore(sizeof(RamData_t), &recovered))
+			{
+				lastKadr = int32_t(recovered);
+				workData.AppState = APP_WORK;
+				StandBy(false);
+			}
+			else
+			{
+				workData.AppState = APP_IDLE;
+				StandBy(true);
+			}
 		}
 		else
 		{
@@ -691,7 +698,7 @@ int main(void)
 		SaveResetInEEP(&lastKadr);
 		ResetFunction = 77;
 	
-		wdt_enable(WDTO_N);
+		if (workData.AppState != APP_IDLE) wdt_enable(WDTO_N);
 	}
 
 	LastKadrEEPChargeUpdate = workData.time;
@@ -831,11 +838,12 @@ int main(void)
 
 				    StandBy(false);
 
-					if (!Ram.cleared()) 
+					if (Ram.prepareClear()) workData.AppState = APP_CLEAR_RAM;
+					else
 					{
-						Ram.startClear();
+						workData.AppState = APP_IDLE;
+						StandBy(true);
 					}
-					workData.AppState = APP_CLEAR_RAM;
 				break;
 					
 				case APP_CLEAR_RAM:					
@@ -850,8 +858,13 @@ int main(void)
 				    //	17.3.25 OLD: if (workData.time == 0)
 					if (workData.time >= 0)
 					{
+						if (!Ram.beginAuthorizedEmpty())
+						{
+							workData.AppState = APP_IDLE;
+							StandBy(true);
+							break;
+						}
 						workData.AppState = APP_WORK;						
-						Ram.ResetPageBase();
 						ResetFunction = 33;
 						SaveChargeAndStateToEEP_Async();
 						ResetFunction = 34;
@@ -871,7 +884,11 @@ int main(void)
 					ResetWdrADC();
 					
 				    ResetFunction = 4;
-					Ram.writeRecord((uint8_t*) &workData.time, sizeof(RamData_t));	
+					if (!Ram.writeRecord((uint8_t*) &workData.time, sizeof(RamData_t)))
+					{
+						workData.AppState = APP_IDLE;
+						StandBy(true);
+					}
 				    ResetFunction = 40;
 				break;
 			}

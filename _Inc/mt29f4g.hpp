@@ -14,6 +14,7 @@
 #include <clock.hpp>
 #include <tools.h>
 #include <crc.h>
+#include "nand_archive_guard.hpp"
 #ifdef DIOD
 #include <Indicator.hpp>
 #endif
@@ -88,6 +89,7 @@ typedef enum {
     NAND_BAD_RESTORE_1 = 1 << 4,
     NAND_BAD_RESTORE_2 = 1 << 5,
     NAND_BAD_RESTORE_3 = 1 << 6,
+    NAND_UNCERTAIN = 1 << 7,
 
     // критическая ошибка чтения        
     NAND_BAD_REIS = 1 << 8,
@@ -296,7 +298,16 @@ public:
     // for writing   
     RowAddrs waddr;
     reis_t wreis;
-    bool WCursorStatus;
+    bool WCursorStatus; // prepared by an explicit start or verified reboot
+    bool Mounted;
+    bool WriteActive;
+    bool archiveFault(nand_errors_t e = NAND_UNCERTAIN) {
+        WCursorStatus = WriteActive = false;
+        if (Callback != NULL) Callback(e);
+        return false;
+    }
+    bool hasWriteCursor(void) const { return WCursorStatus || WriteActive; }
+    void closeWriteCursor(void) { WCursorStatus = WriteActive = false; }
     uint8_t page[PAGE_SIZE];
     uint16_t pageCnt;
 
@@ -467,7 +478,7 @@ public:
 
         for (uint8_t i = 0; i < tmout100us; i++) {
             lastStatus = spi(0);
-            if (!CHECK_OIP(lastStatus)) {
+            if (!(lastStatus & (SPI_NAND_OIP | SPI_NAND_CRBSY))) {
                 CS_off();
                 return true;
             }
@@ -483,7 +494,7 @@ public:
         CS_on();
         SPI_write(cmdadr, 4);
         CS_off();
-        return waitRDY(10);
+        return waitRDY(10) && nand_archive::eccReadable(lastStatus);
     }
 
      void CacheRead(loadCol* col, uint8_t* buf, uint16_t len) {
@@ -505,16 +516,24 @@ public:
         return res;
     }
 
-    bool SkipBlock(RowAddrs*a, reis_t*z) {
-        uint8_t bad = 0xAA;
-        bool res = PageRead(a, BAD_BLOCK_BYTE, &bad, 1);
-        if (!res || (bad != 0xFF)) {
-            return true;
-        }
-        loadCol c = {.col = NAND_REIS};
-        CacheRead(&c, (uint8_t*) z, sizeof (reis_t));
-        // стертый блок без форматирования появляется вместе с плохим блоком при сдвиге данных
-        return z->reis == 0xFFFF;
+    enum class BlockKind : uint8_t { ErasedHeader, BadMarker, Data, ReadError };
+    BlockKind readBlockHeader(RowAddrs* a, reis_t* z) {
+        // The factory bad-block marker itself is outside on-die ECC coverage.
+        // Read the marker after a completed operation, even if the rest is unreadable.
+        uRowAddrs* r = (uRowAddrs*) a;
+        uint8_t cmd[4] = {SPI_NAND_PAGE_READ, r->B[2], r->B[1], r->B[0]};
+        CS_on(); SPI_write(cmd, sizeof cmd); CS_off();
+        if (!waitRDY(10)) return BlockKind::ReadError;
+        uint8_t mark;
+        loadCol c = {.col = BAD_BLOCK_BYTE};
+        CacheRead(&c, &mark, 1);
+        if (mark != 0xFF) return BlockKind::BadMarker;
+        if (!nand_archive::eccReadable(lastStatus)) return BlockKind::ReadError;
+        c.col = NAND_REIS;
+        CacheRead(&c, (uint8_t*)z, sizeof *z);
+        if (z->reis == 0xFFFF && z->block == 0xFFFF) return BlockKind::ErasedHeader;
+        if (z->reis == 0xFFFF || z->block >= NUM_BLOCKS) return BlockKind::ReadError;
+        return BlockKind::Data;
     }
 
     INLN bool NAND_ReadPage(RowAddrs* adr, uint16_t col, uint8_t*ppage, uint16_t len) {
@@ -630,101 +649,125 @@ public:
         LastReis.endBlock = a.block;
     }
 
-    INLN bool _IsEmptyPage(void) {
-        loadCol c = {0};
-        uint8_t b[128];
-        CacheRead(&c, b, 128);
-        for (uint8_t i = 0; i < 128; i++) if (b[i] != 0xFF) return false;
+    // Check the entire logical page and spare area, not an initial sample.
+    bool cacheBlank(void) {
+        uint8_t b[64];
+        for (uint16_t off = 0; off < PAGE_SIZE; off += sizeof b) {
+            loadCol c = {off};
+            CacheRead(&c, b, sizeof b);
+            for (uint8_t x : b) if (x != 0xFF) return false;
+        }
         return true;
     }
 
-    INLN bool _ReadNextPade(RowAddrs* a) {
-        a->page++;
-        if (a->page != 0) {
-            BeginPageRead(a);
-            return _IsEmptyPage();
-        } else return true;
-    }
-
-    //INLN 
-    bool Restore(lastReisInfo_t* lastEepromReis, uint16_t len, int32_t* lastKadr) {
-        if (lastEepromReis->reis == LastReis.reis && lastEepromReis->startBlock == LastReis.startBlock) {
-            // Restore
-            bool IsEmpty;
-            restore_cnt = 0;
-
-            
-            rlogadr = 0xFFFFFFFF;
-            wreis.reis = LastReis.reis;
-            wreis.block = LastReis.blocks - 1;
-            CurrReisStartBlock = LastReis.startBlock;
-
-
-            // 1. адрес текущего (записываемого) блока //
-
-            restore_begin_addr = (uint32_t) (LastReis.blocks - 1) * PAGE_DATA_SIZE * NUM_PAGES_PER_BLOCK;
-
-            uint32_t kadr_0 = restore_begin_addr / len; 
-            restore_expect_kadr = kadr_0+1;
-            pageCnt = (kadr_0 * len) % PAGE_DATA_SIZE; 
-            if (pageCnt > 0)
-            {
-                pageCnt = (pageCnt + len) % PAGE_DATA_SIZE; // next kadr in new block 
-                restore_expect_kadr++;
-            }
-
-            waddr.block = LastReis.endBlock;
-            waddr.page = 0;
-
-            init();
-
-            BeginPageRead(&waddr);
-            // метка рейса пишется при записи нулевой страницы
-            // поэтому IsEmpty = false
-            IsEmpty = _IsEmptyPage();
-            
-            while (restore_cnt <= NUM_PAGES_PER_BLOCK) {
-                if (IsEmpty) {
-                    unlockAllBlock();
-                    // восстановить pageCnt waddr wreis и т.д.
-                    *lastKadr = restore_expect_kadr-1;
-                    // полный блок (произошло отключение при заполнении кадрами 0 страницы хорошего блока)
-                    bool Res = true;
-                    if (waddr.page == 0) {
-                        wreis.block++;
-
-                        Res = NextEraseToGood();
-                    }
-                    deinit();
-                    if (!Res && Callback != NULL) Callback(NAND_BAD_RESTORE_3);
-                    return Res;
-                } else {
-                    loadCol c = {pageCnt};
-                    CacheRead(&c, (uint8_t*)&restore_read_kadr, 4);
-                    pageCnt += len;
-                    if (restore_read_kadr != restore_expect_kadr) 
-                    {
-                        if (Callback != NULL) Callback(NAND_BAD_RESTORE_1);
-                        deinit();
-                        return false;
-                    }
-                    restore_expect_kadr++;
-                    if (pageCnt >= PAGE_DATA_SIZE) {
-                        pageCnt -= PAGE_DATA_SIZE;
-                        IsEmpty = _ReadNextPade(&waddr);
-                        restore_cnt++;
-                    }
-                }
-            }
-            deinit();
-            if (Callback != NULL) Callback(NAND_BAD_RESTORE_3);
-            return false;
-        } else {
-            if (Callback != NULL) Callback(NAND_BAD_RESTORE_2);
-            return false;
+    bool blockBlank(uint16_t block, uint8_t first = 0) {
+        for (uint8_t p = first; p < NUM_PAGES_PER_BLOCK; ++p) {
+            RowAddrs a = {.page = p, .block = block};
+            if (!BeginPageRead(&a) || !cacheBlank()) return false;
         }
+        return true;
     }
 
+    // Only skip blocks with a positively read bad-block marker. No erase in recovery.
+    bool nextBlankBlock(uint16_t after, uint16_t* found) {
+        RowAddrs a = {.page = 0, .block = after};
+        for (uint8_t i = 0; i < 40; ++i) {
+            ++a.block;
+            reis_t header;
+            const auto kind = readBlockHeader(&a, &header);
+            if (kind == BlockKind::BadMarker) continue;
+            if (kind != BlockKind::ErasedHeader || !blockBlank(a.block)) return false;
+            *found = a.block;
+            return true;
+        }
+        return false;
+    }
+
+    bool Restore(lastReisInfo_t* saved, uint16_t len, int32_t* lastKadr, bool waiting) {
+        closeWriteCursor();
+        if (!Mounted || len < sizeof(uint32_t) || len > PAGE_DATA_SIZE ||
+            saved->startBlock >= NUM_BLOCKS || saved->endBlock >= NUM_BLOCKS)
+            return archiveFault(NAND_BAD_RESTORE_2);
+        // EEPROM may describe a prepared run that has not committed even one page.
+        // Accept only the exact next blank block of the same identity; do not re-erase.
+        if (nand_archive::pending(saved->reis, saved->blocks, saved->startBlock,
+                                 saved->endBlock, LastReis.reis)) {
+            uint16_t b;
+            init();
+            const bool ok = nextBlankBlock(LastReis.endBlock, &b) && b == saved->startBlock && unlockAllBlock();
+            deinit();
+            if (!ok) return archiveFault(NAND_BAD_RESTORE_2);
+            rlogadr = 0xFFFFFFFF;
+            waddr = {.page = 0, .block = b};
+            wreis = {saved->reis, 0};
+            CurrReisStartBlock = b;
+            pageCnt = 0;
+            WCursorStatus = waiting;
+            WriteActive = !waiting;
+            if (!waiting) *lastKadr = 0;
+            return true;
+        }
+        if (waiting || !LastReis.blocks || saved->reis != LastReis.reis ||
+            saved->startBlock != LastReis.startBlock || saved->blocks > LastReis.blocks)
+            return archiveFault(NAND_BAD_RESTORE_2);
+        rlogadr = 0xFFFFFFFF;
+        wreis = {LastReis.reis, uint16_t(LastReis.blocks - 1)};
+        CurrReisStartBlock = LastReis.startBlock;
+        waddr = {.page = 0, .block = LastReis.endBlock};
+        const uint32_t begin = uint32_t(wreis.block) * PAGE_DATA_SIZE * NUM_PAGES_PER_BLOCK;
+        const uint32_t end = begin + uint32_t(PAGE_DATA_SIZE) * NUM_PAGES_PER_BLOCK;
+        init();
+        // Read every page in the tail block, separating read failure from proven blank.
+        uint32_t boundary = end;
+        for (uint8_t p = 0; p < NUM_PAGES_PER_BLOCK; ++p) {
+            RowAddrs a = {.page = p, .block = waddr.block};
+            if (!BeginPageRead(&a)) { deinit(); return archiveFault(); }
+            if (cacheBlank()) {
+                if (boundary == end) boundary = begin + uint32_t(p) * PAGE_DATA_SIZE;
+            } else if (boundary != end) {
+                deinit(); return archiveFault(NAND_BAD_RESTORE_1);
+            }
+        }
+        // If an existing record crosses into the erased tail, its bytes cannot be
+        // reconstructed safely. Keep the old archive readable; require a new command.
+        if (!nand_archive::alignedTail(boundary, len) || boundary == begin) {
+            deinit(); return archiveFault(NAND_BAD_RESTORE_1);
+        }
+
+        // Confirm the first and last persisted record IDs in this physical tail block.
+        // Do not use an unchecked offset or treat a transposed/missing frame as erased.
+        const uint32_t first = ((begin + len - 1) / len) * len;
+        const uint32_t last = boundary - len;
+        if (first > last || !checkRecordId(first, begin, len) || !checkRecordId(last, begin, len)) {
+            deinit(); return archiveFault(NAND_BAD_RESTORE_1);
+        }
+        if (boundary == end) {
+            uint16_t b;
+            if (!nextBlankBlock(waddr.block, &b)) { deinit(); return archiveFault(); }
+            waddr.block = b;
+            ++wreis.block;
+        } else {
+            waddr.page = (boundary - begin) / PAGE_DATA_SIZE;
+        }
+        pageCnt = 0;
+        if (!unlockAllBlock()) { deinit(); return archiveFault(); }
+        *lastKadr = boundary / len;
+        deinit();
+        WriteActive = true;
+        return true;
+    }
+
+    bool checkRecordId(uint32_t offset, uint32_t begin, uint16_t len) {
+        uint32_t stored = 0;
+        for (uint8_t i = 0; i < sizeof stored; ++i) {
+            const uint32_t pos = offset - begin + i;
+            RowAddrs a = {.page = uint8_t(pos / PAGE_DATA_SIZE), .block = waddr.block};
+            if (!BeginPageRead(&a)) return false;
+            loadCol c = {uint16_t(pos % PAGE_DATA_SIZE)};
+            CacheRead(&c, ((uint8_t*)&stored) + i, 1);
+        }
+        return stored == offset / len + 1;
+    }
 
     bool SetLastReis(uint16_t reis)
     {
@@ -735,7 +778,9 @@ public:
 
         while (cnt < NUM_BLOCKS) {
                     
-            if (SkipBlock(&a, &cur)) {
+            auto kind = readBlockHeader(&a, &cur);
+            if (kind == BlockKind::ReadError) { deinit(); return false; }
+            if (kind != BlockKind::Data) {
                 a.block++;
                 cnt++;
                 continue;
@@ -750,7 +795,9 @@ public:
                 cnt = 0;
                 a.block++;
                 while (cnt < NUM_BLOCKS) {
-                    if (SkipBlock(&a, &cur)) {
+                    kind = readBlockHeader(&a, &cur);
+                    if (kind == BlockKind::ReadError) { deinit(); return false; }
+                    if (kind != BlockKind::Data) {
                         a.block++;
                         cnt++;
                         continue;
@@ -782,6 +829,9 @@ public:
     //    и заодно инициализация структуры LastReis 
 
     bool NAND_CheckFormat(void) {
+        const lastReisInfo_t previous = LastReis;
+        Mounted = false;
+        rlogadr = 0xFFFFFFFF;
         init();
         RowAddrs a = {.page = 0, .block = NUM_BLOCKS - 1};
         uint16_t cnt = 0;
@@ -792,7 +842,13 @@ public:
         bool first = true;
 
         while (cnt < NUM_BLOCKS) {
-            if (SkipBlock(&a, &cur)) {
+            const auto kind = readBlockHeader(&a, &cur);
+            if (kind == BlockKind::ReadError) {
+                deinit();
+                LastReis = previous;
+                return archiveFault();
+            }
+            if (kind != BlockKind::Data) {
                 a.block--;
                 cnt++;
                 continue;
@@ -826,22 +882,29 @@ public:
             cnt++;
         }
         deinit();
-        LastReis.blocks++;
-        if (Callback != NULL && badblcnt != 0) Callback(NAND_BAD_CH_FORMAT_BLO);
-        if (Callback != NULL && badzaezd > 1) Callback(NAND_BAD_CH_FORMAT_REI);
-        return badblcnt == 0 && badzaezd <= 1;
+        if (first || LastReis.startBlock >= NUM_BLOCKS ||
+            badblcnt || badzaezd > 1) {
+            LastReis = previous;
+            return archiveFault(badblcnt ? NAND_BAD_CH_FORMAT_BLO :
+                                badzaezd > 1 ? NAND_BAD_CH_FORMAT_REI : NAND_UNCERTAIN);
+        }
+        ++LastReis.blocks;
+        Mounted = true;
+        return true;
     }
 
     void NAND_CheckBadBlocks(uint16_t* bb, uint8_t cnt) {
         RowAddrs a = {0, 0};
         uint8_t badIdx = 0;
 
+        if (!cnt) return;
         init();
         for (uint16_t i = 0; i < NUM_BLOCKS; i++) {
             a.block = i;
-            uint8_t bad = 0;
-            PageRead(&a, BAD_BLOCK_BYTE, (uint8_t*) & bad, 1);
-            if (bad != 0xFF) {
+            reis_t header;
+            const auto kind = readBlockHeader(&a, &header);
+            if (kind == BlockKind::ReadError) { if (Callback) Callback(NAND_UNCERTAIN); deinit(); return; }
+            if (kind == BlockKind::BadMarker) {
                 bb[badIdx++] = i;
                 if (Callback != NULL) Callback(NAND_BAD_BLOCK);
                 if (badIdx == cnt) {
@@ -853,8 +916,9 @@ public:
         deinit();
     }
 
-    INLN void unlockAllBlock(void) {
+    INLN bool unlockAllBlock(void) {
         SetFeature(SPI_NAND_BLKLOCK_REG_ADDR, 0);
+        return GetFeature(SPI_NAND_BLKLOCK_REG_ADDR) == 0;
     }
     //int16_t dist(reis_t* l, reis_t*r)
     //{
@@ -862,35 +926,54 @@ public:
     //else return r->block - l->block;
     //}
 
-    bool NAND_IsNotFormatted(void) {
-        RowAddrs a;
-        a.block = NUM_BLOCKS - 40;
-        a.page = 0;
-        reis_t z;
-        uint8_t cnt = 0;
-        init();
-        while (cnt++ < 40 && SkipBlock(&a, &z)) a.block++;
-        deinit();
-//        if (cnt >= 20) {
-//            if (Callback != NULL) Callback(NAND_NOT_FORMATED);
-//        }
-        return cnt >= 20;
+    bool MountArchive(void) {
+        closeWriteCursor();
+        Mounted = false;
+        if (!NAND_Reset() || !NAND_Identify()) return archiveFault();
+        return NAND_CheckFormat();
     }
 
-     void NAND_Format(void) {
+    bool NAND_Identify(void) {
+        if (NAND_ReadID() != ((NAND_ID_MANUFACTURER << 8) | NAND_ID_DEVICE)) return false;
+        // Micron M70A defaults may enable continuous read. Archive code uses page cache.
         init();
-        unlockAllBlock();
+        SetFeature(SPI_NAND_CFG_REG_ADDR, ECC_EN);
+        const bool ok = (GetFeature(SPI_NAND_CFG_REG_ADDR) & (CONTI_RD | ECC_EN)) == ECC_EN;
+        deinit();
+        return ok;
+    }
+
+      bool NAND_Format(void) {
+        closeWriteCursor();
+        Mounted = false;
+        if (!NAND_Reset() || !NAND_Identify()) return archiveFault();
+        init();
+        if (!unlockAllBlock()) { deinit(); return archiveFault(); }
+        uint16_t good = 0;
         for (uint16_t b = 0; b < NUM_BLOCKS; b++) {
+            RowAddrs a = {.page = 0, .block = b};
+            reis_t header;
+            const auto kind = readBlockHeader(&a, &header);
+            if (kind == BlockKind::BadMarker) continue;
+            // Explicit full format can clear unreadable data, but not an unresponsive bus.
+            if (kind == BlockKind::ReadError && (lastStatus & (SPI_NAND_OIP | SPI_NAND_CRBSY))) {
+                deinit(); return archiveFault();
+            }
             if (BlockEraseWithMarkBad(b)) {
-                uint16_t cb = (b + NUM_BLOCKS + 0) % NUM_BLOCKS;
-                reis_t z = {cb / 256, cb % 256};
+                // Preserve the two-field format; skip hardware bad blocks in logical numbering.
+                reis_t z = {uint16_t(good / 256), uint16_t(good % 256)};
 
                 bool res = _writeReis(b, &z);
 
-                if (!(res && ((lastStatus & SPI_NAND_PF) == 0))) markBadBlock(b);
+                if (!res) { deinit(); return archiveFault(); }
+                if (lastStatus & SPI_NAND_PF) markBadBlock(b);
+                else ++good;
+            } else if (lastStatus & (SPI_NAND_OIP | SPI_NAND_CRBSY)) {
+                deinit(); return archiveFault();
             }
         }
         deinit();
+        return good ? NAND_CheckFormat() : archiveFault();
     }
     // низкоуровнивые функции записи страницы	
     // _writeReis markBadBlock _pageWrite
@@ -995,25 +1078,22 @@ public:
     }
 
     bool BlockEraseWithMarkBad(uint16_t block) {
-        if (!_BlErase(block) || (lastStatus & SPI_NAND_EF) != 0) {
+        if (!_BlErase(block)) return false; // timeout is not proof of a bad block
+        if (lastStatus & SPI_NAND_EF) {
             markBadBlock(block);
             return false;
         } else return true;
     }
 
-    INLN bool _ChekEraseMarkBad(uint16_t block) {
-        RowAddrs a = {0};
-        a.block = block;
-        uint8_t bad = 0xAA;
-        if (!PageRead(&a, BAD_BLOCK_BYTE, &bad, 1) || (bad != 0xFF)) return false;
-
-        return BlockEraseWithMarkBad(block);
-    }
-
     bool EraseToGood(void) {
-        for (uint8_t i = 0; i < 40; i++) {
-            if (_ChekEraseMarkBad(waddr.block)) return true;
-            waddr.block++;
+        for (uint8_t i = 0; i < 40; i++, waddr.block++) {
+            RowAddrs a = {.page = 0, .block = waddr.block};
+            reis_t header;
+            const auto kind = readBlockHeader(&a, &header);
+            if (kind == BlockKind::ReadError) return false;
+            if (kind == BlockKind::BadMarker) continue;
+            if (BlockEraseWithMarkBad(waddr.block)) return true;
+            if (lastStatus & (SPI_NAND_OIP | SPI_NAND_CRBSY)) return false;
         }
         return false;
     }
@@ -1030,7 +1110,7 @@ public:
         SPI_write(cmdadrfrom, 4);
         CS_off();
 
-        if (!waitRDY(10)) return false;
+        if (!waitRDY(10) || !nand_archive::eccReadable(lastStatus)) return false;
 
         writeEna();
 
@@ -1063,8 +1143,7 @@ public:
             f.row.page = i;
             t.row.page = i;
             if (!_pageMove(&f, &t)) {
-                markBadBlock(to);
-                return false;
+                return false; // read failure is not evidence that destination is bad
             }
         }
         return true;
@@ -1088,28 +1167,27 @@ public:
                 return true;
             }
             // блок который записывался но произошла ошибка
+            if (lastBadBlock != 0xFFFF || (lastStatus & (SPI_NAND_OIP | SPI_NAND_CRBSY))) return false;
             lastBadBlock = waddr.block;
-
             if (!NextEraseToGood()) return false;
-
-            if (waddr.page > 0) {
-                while (!BlockMove(lastBadBlock, waddr.block, waddr.page)) {
-                    if (!NextEraseToGood()) return false;
-                }
-            }
+            if (waddr.page > 0 && !BlockMove(lastBadBlock, waddr.block, waddr.page)) return false;
         }
     }
 
     bool flash(void) {
+            if (!WriteActive) return false;
+            if (!pageCnt) return true;
             init();
             uint16_t pc = PAGE_DATA_SIZE - pageCnt;
             memset(&page[pageCnt], 0xFF, pc);
             bool res = _wPage();
             deinit();
-            return res;
+            pageCnt = 0;
+            return res || archiveFault();
         }
     
     bool write(void* vbuf, buf_len_t cnt) {
+        if (!WriteActive || !cnt || cnt > PAGE_DATA_SIZE) return false;
         bool res = true;
         uint8_t* buf = (uint8_t*) vbuf;
         if (pageCnt + cnt >= PAGE_DATA_SIZE) {
@@ -1119,6 +1197,7 @@ public:
             init();
             res = _wPage();
             deinit();
+            if (!res) return archiveFault();
             pageCnt = 0;
             cnt -= pc;
             buf += pc;
@@ -1133,6 +1212,9 @@ public:
 public:
 
     INLN ram_t(void) {
+        Callback = NULL;
+        Mounted = WCursorStatus = WriteActive = false;
+        LastReis = {0, 0, 0xFFFF, 0xFFFF};
         rlogadr = 0xFFFFFFFF;
         //CHIP SELECT
         PCS_1.DIRSET = 1 << bitCS1;
@@ -1193,6 +1275,8 @@ public:
     }
 
     bool InitNewReis(void) {
+        closeWriteCursor();
+        if (!Mounted || !LastReis.blocks || LastReis.reis >= 0xFFFE) return archiveFault();
         pageCnt = 0;
         init();
         rlogadr = 0xFFFFFFFF;
@@ -1200,21 +1284,24 @@ public:
         waddr.page = 0;
         wreis.reis = LastReis.reis + 1;
         wreis.block = 0;
-        unlockAllBlock();
+        if (!unlockAllBlock()) { deinit(); return archiveFault(); }
         bool res = NextEraseToGood();
         CurrReisStartBlock = waddr.block;
         deinit();
-        return res;
+        if (!res) return archiveFault();
+        WCursorStatus = true;
+        return true;
     }
 
-    INLN void ResetPageBase(void) {
-        if (!WCursorStatus) InitNewReis();
+    INLN bool ResetPageBase(void) {
+        if (!WCursorStatus) return false;
         WCursorStatus = false;
+        WriteActive = true;
+        return true;
     }
 
     INLN bool startClear(void) {
-        WCursorStatus = InitNewReis();
-        return true;
+        return InitNewReis();
     }
 
     INLN bool checkReadReady(void) {
@@ -1228,7 +1315,7 @@ public:
         if (++raddr.page == 0) {
             raddr.block++;
             reis_t z;
-            while (SkipBlock(&raddr, &z)) raddr.block++;
+            if (!findReadableBlock(&raddr, &z)) return false;
 
             if (z.reis != rreis.reis || rBlocksToEnd == 0) {
                 if (Callback != NULL) Callback(NAND_BAD_REIS);
@@ -1247,18 +1334,18 @@ public:
             if (rcol == PAGE_DATA_SIZE) {
                 //next page block
                 if (!NextPageBlock()) return false;
-                BeginPageRead(&raddr);
+                if (!BeginPageRead(&raddr)) { rlogadr = 0xFFFFFFFF; return false; }
             }
             return true;
         }
-        rlogadr = rr->addr;
+        rlogadr = 0xFFFFFFFF;
         // смещение в логических блоках 0..bloks-1
-        uint16_t rLogBlock = (rlogadr >> (COL_DATA_BITS + ROW_ADDRESS_PAGE_BITS));
+        uint16_t rLogBlock = (rr->addr >> (COL_DATA_BITS + ROW_ADDRESS_PAGE_BITS));
         if (rLogBlock >= LastReis.blocks) return false;
         // колонка (смещение в странице)0..2047
-        rcol = rlogadr & (PAGE_DATA_SIZE - 1);
+        rcol = rr->addr & (PAGE_DATA_SIZE - 1);
         // страница 0..63
-        uint8_t rpage = (rlogadr >> COL_DATA_BITS) & (NUM_PAGES_PER_BLOCK - 1);
+        uint8_t rpage = (rr->addr >> COL_DATA_BITS) & (NUM_PAGES_PER_BLOCK - 1);
 
         rreis.reis = LastReis.reis;
         // last block 0..bloks-1;
@@ -1270,14 +1357,25 @@ public:
 
         for (uint8_t i = 0; i < 40; i++) {
             reis_t z;
-            while (SkipBlock(&raddr, &z)) raddr.block++;
+            if (!findReadableBlock(&raddr, &z)) return false;
             if (z.reis != rreis.reis) return false;
             if (z.block > rLogBlock) return false;
             if (z.block == rreis.block) {
                 raddr.page = rpage;
-                BeginPageRead(&raddr);
+                if (!BeginPageRead(&raddr)) return false;
+                rlogadr = rr->addr;
                 return true;
             }
+            ++raddr.block;
+        }
+        return false;
+    }
+
+    bool findReadableBlock(RowAddrs* address, reis_t* header) {
+        for (uint8_t i = 0; i < 40; i++, address->block++) {
+            const auto kind = readBlockHeader(address, header);
+            if (kind == BlockKind::ReadError) return false;
+            if (kind == BlockKind::Data) return true;
         }
         return false;
     }

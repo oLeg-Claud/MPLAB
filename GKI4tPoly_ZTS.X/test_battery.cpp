@@ -2,6 +2,7 @@
 #include "phase_zts.hpp"
 #include <cassert>
 #include <initializer_list>
+#include <array>
 #include <cstdio>
 #define __attribute__(x)
 #pragma pack(push,1)
@@ -26,6 +27,7 @@ struct {bool on;void On(){on=true;}} batOn;
 struct {
     uint8_t marker=255,boot=255;
     unsigned bootWrites=0,reject=0,mismatch=0;
+    bool failMarkerAck=false;
     bool SaveBytes(unsigned a,uint8_t* b,unsigned n){
         if(!a) {
             assert(n==1 && !*b);++bootWrites;
@@ -33,7 +35,9 @@ struct {
             if(mismatch){--mismatch;return true;}
             boot=*b;return true;
         }
-        assert(a==28 && n==1);marker=*b;return true;
+        assert(a==28 && n==1);
+        if(failMarkerAck && *b==255)return false;
+        marker=*b;return true;
     }
     void Read(unsigned a,uint8_t* b,unsigned n){assert(a==28 && n==1);*b=marker;}
     unsigned writes;bool Save(unsigned addr,void *p,unsigned n){
@@ -72,7 +76,7 @@ struct Memory {
     enum { Pages=32 };
     uint8_t pages[Pages][256];
     Memory(){memset(pages,255,sizeof pages);}
-    bool busy=false, allow=true,known=true;
+    bool busy=false, allow=true,known=true,dropProgram=false;
     uint32_t jedec=0xc22019;
     bool detect(){return known && !busy;}
     uint8_t preflight(){return known?0:3;}
@@ -84,8 +88,14 @@ struct Memory {
     uint8_t status(){return busy?1:0;}
     bool ready(){return !busy;}
     bool blank(unsigned n){for(auto b:pages[n])if(b!=255)return false;return true;}
+    bool blankChecked(unsigned n,bool& empty){if(!known || busy || n>=Pages)return false;empty=blank(n);return true;}
+    bool readChecked(unsigned n,void* p,uint16_t size,uint8_t off=0){
+        if(!known || busy || n*256+off+size>sizeof pages)return false;
+        read(n,p,size,off);return true;
+    }
     bool program(unsigned n,const void *p,uint16_t size){
-        assert(active && batOn.on && blank(n));memcpy(pages[n],p,size);return true;
+        if(dropProgram)return false;
+        assert(batOn.on && blank(n));memcpy(pages[n],p,size);return true;
     }
     void read(unsigned n,void*p,uint16_t size,uint8_t off=0){assert(n*256+off+size<=sizeof pages);memcpy(p,&pages[n][off],size);}
 } flash;
@@ -164,7 +174,56 @@ static void testBoot(){
 int main(){
     testBoot();
     workData.AppState=APP_IDLE;
-    mountStorage(); assert(!journal.failed);
+    mountStorage(); assert(journal.failed && !journal.canOpen());
+    eep_kadr_charge.kadr.AppState=APP_IDLE;
+    const auto empty=request(1,0);
+    assert((empty.status&zts::Error) && !active && workData.AppState==APP_IDLE && !eep.writes);
+    StandBy(true); Com.sent=0; linkZts=zts::Link();
+    auto commission=[](){
+        memcpy(Com.buf,":GZ02",5); seal(Com.buf,7);
+        assert(consumeRunCommand(7) && workData.AppState==APP_CLEAR_RAM);
+        storage.busy=false;
+        memset(storage.pages,255,sizeof storage.pages);
+        for(unsigned i=0;i<storage.Pages;++i)serviceErase();
+        assert(workData.AppState==APP_IDLE && journal.canOpen() && !journal.next);
+        assert(eep.marker==EmptyAuthorized);
+    };
+    auto silence=[](){
+        StandBy(true); Com.sent=0; linkZts=zts::Link();
+    };
+    commission();
+    const unsigned erases=storage.starts;
+    mountStorage(); // The verified marker survives reset, and no further erase is issued.
+    assert(journal.canOpen() && eep.marker==EmptyAuthorized && storage.starts==erases);
+    storage.dropProgram=true;
+    request(2,0);
+    assert(journal.failed && !active && workData.AppState==APP_IDLE && !eep.writes);
+    assert(eep.marker==FirstHeaderPending);
+    storage.dropProgram=false;
+    mountStorage(); // A missing header after reservation does NOT allow repeat programming.
+    assert(journal.failed && !journal.canOpen() && eep.marker==FirstHeaderPending);
+    for(unsigned retry=0;retry<3;++retry) {
+        const auto rsp=request(3+retry,0);
+        assert((rsp.status&zts::Error) && !active && !journal.next && !eep.writes);
+    }
+    assert(storage.starts==erases);
+    silence();
+    commission();
+    eep.failMarkerAck=true;
+    request(10,0);
+    assert(!active && workData.AppState==eraseError && eep.marker==FirstHeaderPending);
+    assert(!memcmp(storage.pages[0],"GZ02",4) && !eep.writes);
+    std::array<uint8_t,256> saved;
+    memcpy(saved.data(),storage.pages[0],saved.size());
+    eep.failMarkerAck=false;
+    workData.AppState=APP_IDLE;
+    mountStorage(); // A proven header lets reboot retire the marker, without erasing it.
+    assert(journal.canOpen() && journal.next==1 && eep.marker==NoMarker);
+    assert(!memcmp(saved.data(),storage.pages[0],saved.size()));
+    silence();
+    commission();
+    storage.starts=0;
+    puts("PASS explicit erased authorization across reset, no retry after failed header, good pending header preserved");
     eep_batt_volum.volum=NAN;eep_kadr_charge.charge.AccCharge=NAN;
     initBattery(); assert(!haveCapacity && ltc2942c::restored==0);
     eep_batt_volum.volum=10;eep_kadr_charge.charge.AccCharge=2;
@@ -225,13 +284,14 @@ int main(){
         assert(consumeRunCommand(7));
     };
     erase(true);assert(!storage.starts);
+    request(42000,100);erase();assert(!storage.starts && active);
+    sendStop(7,0);
     storage.known=false;erase();
     assert(!storage.starts && eep.marker==255 && eraseReason==3);
     storage.known=true;workData.AppState=APP_IDLE;
     Com.buf[0]=0x37;Com.buf[1]=17;Com.buf[2]=70;Com.buf[3]=76;
     assert(consumeRunCommand(6) && Com.buf[14]==32 && Com.buf[15]==0 && Com.buf[16]==0 && Com.buf[17]==0);
-    request(42000,100);erase();assert(!storage.starts && active);
-    sendStop(7,0);
+    request(43000,100);assert(!active && journal.failed);
     erase();assert(storage.starts==1 && workData.AppState==1 && eep.marker==0xa6);
     erase();sendStop(7,0);request(43000,100);
     assert(!active && storage.starts==1 && workData.AppState==1);
@@ -254,7 +314,7 @@ int main(){
     erase();storage.pages[17][127]=255;storage.busy=false;
     serviceErase();mountStorage();
     for(int i=0;i<32;++i)serviceErase();
-    assert(workData.AppState==4 && eep.marker==255 && !journal.failed && !journal.next);
+    assert(workData.AppState==4 && eep.marker==EmptyAuthorized && !journal.failed && !journal.next);
     request(250000,0);assert(journal.session==1);sendStop(7,0);
     storage.jedec=0xc8471a; erase();
     ztsFirstByte+=500000;serviceErase();assert(workData.AppState==APP_CLEAR_RAM);
